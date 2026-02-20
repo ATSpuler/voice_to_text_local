@@ -59,3 +59,6 @@ credentials*
 *.swp
 *.swo
 *~
+
+# App bundle (built by build_app.sh into ~/Applications, not tracked)
+VoiceToText.app/
