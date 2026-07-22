@@ -27,8 +27,20 @@ on run
 
 	tell application "Terminal"
 		activate
-		do script "export PATH='" & envPath & "'; export CONDA_PREFIX='" & condaPrefix & "'; cd '" & projectDir & "' && bash start_voice_system.sh"
+		set w to do script "export PATH='" & envPath & "'; export CONDA_PREFIX='" & condaPrefix & "'; cd '" & projectDir & "' && bash start_voice_system.sh; exit"
 	end tell
+
+	-- Wait for the script to finish then close the window
+	repeat
+		delay 2
+		tell application "Terminal"
+			if not busy of w then
+				close w
+				if (count of windows) is 0 then quit
+				exit repeat
+			end if
+		end tell
+	end repeat
 end run
 APPLESCRIPT
 

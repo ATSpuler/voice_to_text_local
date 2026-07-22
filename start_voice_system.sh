@@ -11,12 +11,16 @@ LOG_DIR="${SCRIPT_DIR}/logs"
 LOG_FILE="${LOG_DIR}/startup_$(date +%Y%m%d_%H%M%S).log"
 SERVER_HOST="100.107.71.56"
 SERVER_PORT="8000"
+SERVER_URL="http://${SERVER_HOST}:${SERVER_PORT}/"
 SERVER_USER="al"
 SERVER_PATH="voice_to_text_local"
 CLIENT_SESSION="voice_client"
 SERVER_SESSION="voice_server"
-MAX_RETRIES=30
+MAX_RETRIES=60
 RETRY_INTERVAL=2
+HTTP_TIMEOUT=5
+REMOTE_LOG_LINES=200
+SSH_OPTS=(-o BatchMode=yes -o ConnectTimeout=5)
 
 # Colors for output
 RED='\033[0;31m'
@@ -38,20 +42,36 @@ log_warn() { log "WARN" "$@"; }
 log_error() { log "ERROR" "$@"; }
 log_success() { log "SUCCESS" "$@"; }
 
-# Error handling
-cleanup_on_error() {
-    log_error "Script failed. Cleaning up..."
-
-    # Kill tmux sessions if they exist
+# Cleanup helper
+cleanup_sessions() {
     tmux has-session -t "${CLIENT_SESSION}" 2>/dev/null && tmux kill-session -t "${CLIENT_SESSION}"
-
-    # Try to kill server session on remote
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
-
-    exit 1
+    ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
 }
 
-trap cleanup_on_error ERR
+fetch_remote_server_logs() {
+    log_info "Remote '${SERVER_SESSION}' tmux output:"
+
+    if ! ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null"; then
+        log_warn "Remote tmux session '${SERVER_SESSION}' is not running"
+        return 0
+    fi
+
+    ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "tmux capture-pane -t ${SERVER_SESSION} -p -S -${REMOTE_LOG_LINES}" 2>&1 | tee -a "${LOG_FILE}" || log_warn "Could not fetch remote tmux output"
+}
+
+fail_startup() {
+    local reason="$1"
+    local include_remote_logs="${2:-false}"
+
+    log_error "${reason}"
+
+    if [ "${include_remote_logs}" = "true" ]; then
+        fetch_remote_server_logs
+    fi
+
+    cleanup_sessions
+    exit 1
+}
 
 # Create log directory
 mkdir -p "${LOG_DIR}"
@@ -66,72 +86,141 @@ check_prerequisites() {
 
     # Check if tmux is available
     if ! command -v tmux >/dev/null 2>&1; then
-        log_error "tmux is not installed or not in PATH"
-        exit 1
+        fail_startup "tmux is not installed or not in PATH"
     fi
 
-    # Check if nc (netcat) is available for port checking
-    if ! command -v nc >/dev/null 2>&1; then
-        log_error "netcat (nc) is not installed or not in PATH"
-        exit 1
+    # Check if curl is available for HTTP readiness probing
+    if ! command -v curl >/dev/null 2>&1; then
+        fail_startup "curl is not installed or not in PATH"
     fi
 
     # Check SSH connectivity
-    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "${SERVER_USER}@${SERVER_HOST}" "echo 'SSH connection test'" >/dev/null 2>&1; then
-        log_error "Cannot connect to server via SSH. Check your SSH configuration."
-        exit 1
+    if ! ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "echo 'SSH connection test'" >/dev/null 2>&1; then
+        fail_startup "SSH failure: cannot connect to ${SERVER_USER}@${SERVER_HOST}. Check SSH configuration and reachability."
+    fi
+
+    if ! ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "command -v bash >/dev/null 2>&1 && command -v tmux >/dev/null 2>&1"; then
+        fail_startup "Remote startup requirements missing on ${SERVER_HOST}: expected both 'bash' and 'tmux' in PATH."
     fi
 
     log_success "Prerequisites check passed"
 }
 
+build_remote_start_script() {
+    cat <<EOF
+set -euo pipefail
+cd $(printf '%q' "${SERVER_PATH}")
+
+env_candidates=(.venv venv env .env)
+activate_path=""
+for candidate in "\${env_candidates[@]}"; do
+    if [ -f "\${candidate}/bin/activate" ]; then
+        activate_path="\${candidate}/bin/activate"
+        break
+    fi
+done
+
+if [ -z "\${activate_path}" ]; then
+    echo "ERROR: Missing remote virtualenv in \$(pwd). Checked: .venv, venv, env, .env" >&2
+    exit 42
+fi
+
+tmux kill-session -t $(printf '%q' "${SERVER_SESSION}") 2>/dev/null || true
+
+tmux new-session -d -s $(printf '%q' "${SERVER_SESSION}") -c "\$(pwd)" || exit 43
+tmux set-option -t $(printf '%q' "${SERVER_SESSION}") remain-on-exit on >/dev/null
+
+server_command=\$(printf 'cd %q && source %q && echo %q && python server.py' "\$(pwd)" "\${activate_path}" "Using remote virtualenv: \${activate_path}")
+tmux send-keys -t $(printf '%q' "${SERVER_SESSION}") "bash -lc \$(printf '%q' "\${server_command}")" Enter || exit 43
+sleep 1
+tmux has-session -t $(printf '%q' "${SERVER_SESSION}") || exit 44
+tmux list-panes -t $(printf '%q' "${SERVER_SESSION}") -F '#{pane_dead}' | grep -qx '0' || exit 45
+EOF
+}
+
+remote_session_exists() {
+    ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null" >/dev/null 2>&1
+}
+
+remote_session_dead() {
+    ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "tmux list-panes -t ${SERVER_SESSION} -F '#{pane_dead}' 2>/dev/null | grep -qx '1'" >/dev/null 2>&1
+}
+
 # Start server on remote machine
 start_server() {
     log_info "Starting server on ${SERVER_HOST}..."
+    local remote_script
+    local ssh_output
+    local ssh_status
 
-    # Kill existing server session if it exists
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
+    remote_script="$(build_remote_start_script)"
 
-    # Start new server session
-    ssh "${SERVER_USER}@${SERVER_HOST}" "
-        cd ${SERVER_PATH} &&
-        tmux new-session -d -s ${SERVER_SESSION} &&
-        tmux send-keys -t ${SERVER_SESSION} 'source venv/bin/activate' Enter &&
-        tmux send-keys -t ${SERVER_SESSION} 'python server.py' Enter
-    "
+    set +e
+    ssh_output=$(ssh "${SSH_OPTS[@]}" "${SERVER_USER}@${SERVER_HOST}" "bash -lc $(printf '%q' "${remote_script}")" 2>&1)
+    ssh_status=$?
+    set -e
 
-    if [ $? -eq 0 ]; then
-        log_success "Server session started"
-    else
-        log_error "Failed to start server session"
-        exit 1
+    if [ "${ssh_status}" -ne 0 ]; then
+        case "${ssh_status}" in
+            42)
+                fail_startup "Missing remote virtualenv under ${SERVER_PATH}. Checked .venv, venv, env, and .env." false
+                ;;
+            43)
+                log_error "tmux startup failure on ${SERVER_HOST}:"
+                printf '%s\n' "${ssh_output}" | tee -a "${LOG_FILE}"
+                fail_startup "Remote tmux session '${SERVER_SESSION}' could not be created." true
+                ;;
+            44)
+                log_error "tmux startup failure on ${SERVER_HOST}:"
+                printf '%s\n' "${ssh_output}" | tee -a "${LOG_FILE}"
+                fail_startup "Remote tmux session '${SERVER_SESSION}' disappeared immediately after startup." true
+                ;;
+            45)
+                log_error "Remote server command exited immediately on ${SERVER_HOST}:"
+                printf '%s\n' "${ssh_output}" | tee -a "${LOG_FILE}"
+                fail_startup "Server crash: remote startup command exited before the launcher could begin readiness checks." true
+                ;;
+            *)
+                log_error "SSH/tmux launch output:"
+                printf '%s\n' "${ssh_output}" | tee -a "${LOG_FILE}"
+                fail_startup "SSH failure while launching remote server on ${SERVER_HOST}." false
+                ;;
+        esac
     fi
+
+    if [ -n "${ssh_output}" ]; then
+        printf '%s\n' "${ssh_output}" | tee -a "${LOG_FILE}"
+    fi
+
+    log_success "Server session started"
 }
 
 # Wait for server to be ready
 wait_for_server() {
-    log_info "Waiting for server to be ready on ${SERVER_HOST}:${SERVER_PORT}..."
+    log_info "Waiting for HTTP readiness from ${SERVER_URL}..."
 
     local retry_count=0
 
     while [ $retry_count -lt $MAX_RETRIES ]; do
-        if nc -z "${SERVER_HOST}" "${SERVER_PORT}" 2>/dev/null; then
-            log_success "Server is ready!"
+        if curl --silent --show-error --fail --max-time "${HTTP_TIMEOUT}" "${SERVER_URL}" >/dev/null 2>&1; then
+            log_success "Server passed HTTP readiness probe"
             return 0
-        else
-            retry_count=$((retry_count + 1))
-            log_info "Waiting for server... (${retry_count}/${MAX_RETRIES})"
-            sleep $RETRY_INTERVAL
         fi
+
+        if ! remote_session_exists; then
+            fail_startup "Server crash: remote tmux session '${SERVER_SESSION}' exited before ${SERVER_URL} became ready." true
+        fi
+
+        if remote_session_dead; then
+            fail_startup "Server crash: remote tmux pane exited before ${SERVER_URL} became ready." true
+        fi
+
+        retry_count=$((retry_count + 1))
+        log_info "HTTP probe not ready yet (${retry_count}/${MAX_RETRIES}); retrying in ${RETRY_INTERVAL}s"
+        sleep $RETRY_INTERVAL
     done
 
-    log_error "Server failed to start within $(($MAX_RETRIES * $RETRY_INTERVAL)) seconds"
-
-    # Get server logs for debugging
-    log_info "Fetching server logs for debugging..."
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux capture-pane -t ${SERVER_SESSION} -p" 2>/dev/null || log_warn "Could not fetch server logs"
-
-    exit 1
+    fail_startup "Readiness timeout: ${SERVER_URL} did not return a successful HTTP response within $(($MAX_RETRIES * $RETRY_INTERVAL)) seconds. The server may still be loading the model or be stuck during startup." true
 }
 
 # Start client
@@ -143,23 +232,26 @@ start_client() {
 
     # Check if we're in the right directory
     if [ ! -f "${SCRIPT_DIR}/client_simple_toggle.py" ]; then
-        log_error "client_simple_toggle.py not found in ${SCRIPT_DIR}"
-        exit 1
+        fail_startup "client_simple_toggle.py not found in ${SCRIPT_DIR}"
     fi
 
-    # Start client session
-    tmux new-session -d -s "${CLIENT_SESSION}" -c "${SCRIPT_DIR}"
+    local client_command="cd $(printf '%q' "${SCRIPT_DIR}") && exec python client_simple_toggle.py"
 
-    # Check if virtual environment exists
-    if [ -d "${SCRIPT_DIR}/.venv" ]; then
-        tmux send-keys -t "${CLIENT_SESSION}" 'source .venv/bin/activate' Enter
-    elif [ -d "${SCRIPT_DIR}/venv" ]; then
-        tmux send-keys -t "${CLIENT_SESSION}" 'source venv/bin/activate' Enter
-    else
-        log_warn "No virtual environment found, running with system Python"
+    for candidate in .venv venv env .env; do
+        if [ -f "${SCRIPT_DIR}/${candidate}/bin/activate" ]; then
+            client_command="cd $(printf '%q' "${SCRIPT_DIR}") && source $(printf '%q' "${SCRIPT_DIR}/${candidate}/bin/activate") && exec python client_simple_toggle.py"
+            break
+        fi
+    done
+
+    if ! tmux new-session -d -s "${CLIENT_SESSION}" -c "${SCRIPT_DIR}" "bash -lc $(printf '%q' "${client_command}")"; then
+        fail_startup "Local tmux startup failure: could not start client session '${CLIENT_SESSION}'."
     fi
 
-    tmux send-keys -t "${CLIENT_SESSION}" 'python client_simple_toggle.py' Enter
+    sleep 1
+    if ! tmux has-session -t "${CLIENT_SESSION}" 2>/dev/null; then
+        fail_startup "Local client crash: tmux session '${CLIENT_SESSION}' exited immediately after launch."
+    fi
 
     log_success "Client started in tmux session '${CLIENT_SESSION}'"
 }

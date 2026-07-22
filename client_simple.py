@@ -235,7 +235,7 @@ def main():
     if not client.test_server_connection():
         print("Cannot connect to server. Make sure:")
         print("1. Server is running: ssh al@100.107.71.56")
-        print("2. Run: cd voice_to_text_local && source venv/bin/activate && python server.py")
+        print("2. Run from voice_to_text_local using the first available env: .venv, venv, env, or .env")
         return
     
     client.interactive_mode()
