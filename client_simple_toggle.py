@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Simple Toggle Voice-to-Text Client
-Terminal-only, no permissions needed
+Terminal-based; records with FFmpeg and macOS AVFoundation
 """
 
 import subprocess
@@ -9,7 +9,7 @@ import requests
 import tempfile
 import os
 import time
-import apsw
+import sqlite3
 import datetime
 import termios
 import tty
@@ -19,8 +19,10 @@ import socket
 import threading
 from typing import Optional, Tuple
 
+DEFAULT_SERVER_URL = os.environ.get("VOICE_SERVER_URL", "http://100.81.151.98:8000")
+
 class SimpleToggleClient:
-    def __init__(self, server_url: str = "http://100.107.71.56:8000", db_path: str = "transcriptions.db"):
+    def __init__(self, server_url: str = DEFAULT_SERVER_URL, db_path: str = "transcriptions.db"):
         self.server_url = server_url.rstrip('/')
         self.db_path = db_path
         self.is_recording = False
@@ -46,8 +48,8 @@ class SimpleToggleClient:
         sys.exit(0)
     
     def init_database(self):
-        """Initialize APSW database for storing transcriptions"""
-        db = apsw.Connection(self.db_path)
+        """Initialize SQLite database for storing transcriptions"""
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS transcriptions (
@@ -59,16 +61,18 @@ class SimpleToggleClient:
                 source TEXT DEFAULT 'toggle'
             )
         ''')
+        db.commit()
         db.close()
     
     def save_transcription(self, text: str, language: str = "unknown", duration: int = None):
         """Save transcription to database"""
-        db = apsw.Connection(self.db_path)
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             INSERT INTO transcriptions (text, language, duration, source)
             VALUES (?, ?, ?, ?)
         ''', (text, language, duration, "toggle"))
+        db.commit()
         db.close()
     
     def copy_to_clipboard(self, text: str):
@@ -161,7 +165,7 @@ class SimpleToggleClient:
                 else:
                     print("❌ Transcription failed")
             else:
-                print("⚠️ Recording too short, skipped")
+                print("⚠️ Recording too short; check FFmpeg AVFoundation and microphone permission.")
             
             # Cleanup
             os.unlink(self.current_audio_file.name)
@@ -251,7 +255,7 @@ class SimpleToggleClient:
                 response = requests.post(
                     f"{self.server_url}/transcribe",
                     files=files,
-                    timeout=15
+                    timeout=120
                 )
             
             if response.status_code == 200:
@@ -282,8 +286,8 @@ class SimpleToggleClient:
         """Run the toggle client"""
         if not self.test_server_connection():
             print("Cannot connect to server. Make sure:")
-            print("1. Server is running: ssh al@100.107.71.56")
-            print("2. Run: cd voice_to_text_local && source venv/bin/activate && python server.py")
+            print("1. Confirm the server is reachable over Tailscale")
+            print("2. Start server.py from this project's server environment")
             return
         
         print("🎙️ Simple Toggle Voice-to-Text Client")
@@ -330,10 +334,10 @@ class SimpleToggleClient:
 
 def main():
     print("Simple Toggle Voice-to-Text Client")
-    print("Press 'c' to toggle recording, no permissions needed!")
+    print("Press 'c' to toggle recording; allow microphone access if macOS asks.")
     
     # Use default server URL for automatic launch
-    server_url = "http://100.107.71.56:8000"
+    server_url = DEFAULT_SERVER_URL
     
     client = SimpleToggleClient(server_url)
     client.run()

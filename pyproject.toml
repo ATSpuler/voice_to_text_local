@@ -1,18 +1,29 @@
 [project]
 name = "voice-to-text-local"
 version = "0.1.0"
-description = "Voice-to-text system with Mac client and Ubuntu GPU server"
+description = "Mac dictation client with a CUDA Whisper transcription server"
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [
+    "requests>=2.31.0",
+]
+
+[project.optional-dependencies]
+server = [
     "fastapi>=0.104.0",
     "uvicorn[standard]>=0.24.0",
     "openai-whisper>=20231117",
-    "torch>=2.0.0",
-    "torchaudio>=2.0.0",
+    "torch==2.7.1",
     "python-multipart>=0.0.6",
-    "pyaudio>=0.2.11",
-    "requests>=2.31.0",
-    "websockets>=12.0",
-    "apsw>=3.45.0"
 ]
+
+[tool.uv]
+package = false
+
+[[tool.uv.index]]
+name = "pytorch-cu126"
+url = "https://download.pytorch.org/whl/cu126"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cu126" }

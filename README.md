@@ -1,75 +1,102 @@
-# Voice-to-Text Local System
+# Voice-to-Text Local
 
-Distributed voice-to-text system using OpenAI Whisper with GPU acceleration.
+A Mac records speech and sends it over Tailscale to a Whisper server. Whisper
+returns a transcription in the language spoken; this is dictation, not a
+voice-to-voice assistant or translation service.
 
-## Architecture
+## Current deployment
 
-- **Server**: Ubuntu with RTX 3060 GPU (192.168.0.105:8000)
-- **Client**: macOS 10.15.7 with FFmpeg audio recording
-- **API**: REST endpoints for transcription
+- **Server:** Debian, RTX 4090, NVIDIA driver 560.35.03; current Tailscale IP
+  `100.81.151.98`, API port `8000`.
+- **Client:** macOS 10.15.8 (Catalina), Python 3.9 and FFmpeg with AVFoundation.
+- **Model:** Whisper `turbo` by default. Language is auto-detected.
 
-## Quick Start
+The old server address `100.107.71.56` is not reachable from the current
+server. The clients now default to the current Tailscale IP; override it with
+`VOICE_SERVER_URL` if the server address changes.
 
-### Server (Ubuntu GPU)
+## Set up and start the server
+
+The setup script uses the existing NVIDIA driver; it does not install or
+upgrade drivers. This server's driver supports CUDA 12.6, so the project pins
+PyTorch 2.7.1 with its CUDA 12.6 runtime rather than selecting a newer,
+incompatible CUDA build.
+
 ```bash
-ssh al@192.168.0.105
-cd voice_to_text_local
-source venv/bin/activate
-python server.py
+cd /home/mmurua/scratch/voice_to_text_local
+bash setup_server_fixed.sh
+.venv/bin/python server.py
 ```
 
-### Client (Mac)
+The first server start downloads the Whisper model. Wait for “Model loaded
+successfully” before connecting. Verify from the server with:
 
-**Interactive Mode:**
 ```bash
-python client_simple.py
-# Commands: 'r' record, 'f' file, 'h' history, 't' test, 'q' quit
+curl http://127.0.0.1:8000/
 ```
 
-**Streaming Mode:**
+Expected health fields include `"model_loaded": true`, `"device": "cuda:0"`,
+and `"gpu_available": true`. To select a different model or device, set
+`VOICE_MODEL` (`turbo`, `large-v3`, etc.) or `VOICE_DEVICE` (`auto`, `cuda`, or
+`cpu`) before starting. `auto` falls back to CPU if CUDA is unavailable;
+`cuda` fails loudly instead.
+
+## Native Mac app
+
+The native Catalina app is not built yet. The implementation/build handoff for
+an app launched from Spotlight is in [`MACOS_NATIVE_APP_PLAN.md`](MACOS_NATIVE_APP_PLAN.md).
+The existing Python clients remain available until that app is built and
+accepted on the Mac.
+
+## Set up the Mac Python client
+
+Use the existing Python 3.9 environment, and install only the HTTP dependency:
+
 ```bash
-python client_streaming.py
-# Commands: 's' start streaming, 'o' view output, 't' test, 'q' quit
+python -m pip install 'requests>=2.31.0'
 ```
 
-## Features
+The database uses Python's built-in `sqlite3`; neither APSW nor PyAudio is
+needed. Install/use an FFmpeg build with AVFoundation support and check the
+microphone device if necessary:
 
-- GPU-accelerated Whisper transcription (large model)
-- Real microphone recording via FFmpeg
-- Multi-language support (auto-detection)
-- No PyAudio dependency on client
-- Temporary file handling with cleanup
-- **NEW**: Streaming continuous transcription
-- **NEW**: APSW SQLite database storage
-- **NEW**: Clean text output to files
+```bash
+ffmpeg -f avfoundation -list_devices true -i ""
+```
 
-## Requirements
+macOS may require microphone permission for Terminal (or the app launching the
+client) under **System Preferences → Security & Privacy → Microphone**.
 
-- **Server**: Python 3.9+, CUDA-enabled GPU
-- **Client**: Python 3.9+, FFmpeg for audio recording, APSW
+Configure the current server address if needed:
 
-## Client Features
+```bash
+export VOICE_SERVER_URL='http://100.81.151.98:8000'
+```
 
-### Interactive Mode (`client_simple.py`)
-- One-time recordings
-- File transcription
-- Transcription history viewing
-- Database storage with timestamps
+Then run one of:
 
-### Streaming Mode (`client_streaming.py`)
-- Continuous recording in configurable chunks (default: 5s)
-- Real-time transcription output
-- Clean text output to file (`live_transcription.txt`)
-- Database storage with full metadata
-- Graceful shutdown with processing completion
+```bash
+python client_simple.py          # record, transcribe files, history
+python client_simple_toggle.py   # press c to record, c again to transcribe;
+                                 # copies the result with pbcopy
+python client_streaming.py       # continuous 5-second chunks; Ctrl-C to stop
+```
 
-## Known Issues
+Streaming sends every chunk, including silence; Whisper can hallucinate text on
+quiet audio (a one-second silent test returned “Thank you.”). Five-second
+chunks are recommended; longer chunks may lose their final words. Use manual
+recording when silence artifacts matter.
 
-- **Longer chunks** (10-20s): May lose final portion of speech due to processing timeout
-- **Recommendation**: Use 5-second chunks for best results
+The clients store transcriptions in `transcriptions.db`; audio files are
+removed after transcription. Spanish and other languages are returned as
+spoken: the API explicitly requests Whisper's `transcribe` task, not `translate`.
 
-## API Endpoints
+## API
 
-- `GET /` - Health check
-- `POST /transcribe` - Audio transcription
-- `GET /model-info` - Model status
+- `GET /` — health and model/device status
+- `GET /model-info` — loaded model details
+- `POST /transcribe` — multipart field `audio`, returns `text`, detected
+  `language`, and Whisper segments
+
+The service has no API authentication. Keep port 8000 off the public internet
+and restrict access to trusted LAN/Tailscale peers with the host firewall.

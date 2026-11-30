@@ -1,61 +1,37 @@
-#!/bin/bash
-# SAFE Setup script - run from project directory
+#!/usr/bin/env bash
+# Set up the server environment without changing the system NVIDIA driver.
+set -euo pipefail
 
-echo "🚀 Setting up Voice-to-Text Server..."
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+cd "$SCRIPT_DIR"
 
-# Check we're in the right directory
-if [ ! -f "pyproject.toml" ]; then
-    echo "❌ Error: Run this script from the project directory (where pyproject.toml exists)"
-    echo "Current directory: $(pwd)"
-    echo "Expected files: pyproject.toml, server.py, client.py"
+if ! command -v nvidia-smi >/dev/null 2>&1 || ! nvidia-smi >/dev/null 2>&1; then
+    echo "NVIDIA driver/GPU is not available to this server. Fix that before installing the GPU environment." >&2
+    exit 1
+fi
+if ! command -v uv >/dev/null 2>&1; then
+    echo "uv is required. Install uv, then rerun this script." >&2
     exit 1
 fi
 
-# Check existing NVIDIA setup
-echo "Checking existing NVIDIA setup..."
-nvidia-smi
-if [ $? -ne 0 ]; then
-    echo "❌ NVIDIA driver issue - stopping for safety"
-    exit 1
-fi
-echo "✅ NVIDIA driver working - proceeding safely"
+# pyproject.toml pins PyTorch 2.7.1+cu126, compatible with this server's
+# NVIDIA 560 driver. uv creates the project-local .venv using .python-version.
+uv sync --extra server
 
-# Create virtual environment if it doesn't exist
-if [ ! -d "venv" ]; then
-    python3 -m venv venv
-fi
-
-# Activate virtual environment
-source venv/bin/activate
-
-# Install dependencies from pyproject.toml
-pip install --upgrade pip
-
-# Install PyTorch with CUDA support first (for RTX 3060)
-pip install torch torchaudio --index-url https://download.pytorch.org/whl/cu118
-
-# Install other dependencies
-pip install fastapi uvicorn python-multipart requests websockets
-pip install openai-whisper
-
-# Test PyTorch CUDA
-echo "Testing PyTorch CUDA integration..."
-python3 -c "
+.venv/bin/python - <<'PY'
 import torch
-print(f'PyTorch version: {torch.__version__}')
-print(f'CUDA available: {torch.cuda.is_available()}')
-if torch.cuda.is_available():
-    print(f'CUDA version: {torch.version.cuda}')
-    print(f'GPU count: {torch.cuda.device_count()}')
-    print(f'GPU name: {torch.cuda.get_device_name(0)}')
-    print('✅ GPU setup successful!')
-else:
-    print('⚠️  CUDA not available - check installation')
-"
+import whisper
 
-echo ""
-echo "✅ Setup complete!"
-echo "To start server:"
-echo "  cd $(pwd)"
-echo "  source venv/bin/activate" 
-echo "  python server.py"
+print(f"PyTorch: {torch.__version__}")
+print(f"PyTorch CUDA runtime: {torch.version.cuda}")
+print(f"CUDA available: {torch.cuda.is_available()}")
+if not torch.cuda.is_available():
+    raise SystemExit("PyTorch cannot access CUDA; see the driver/runtime versions above.")
+print(f"GPU: {torch.cuda.get_device_name(0)}")
+print(f"Whisper: {whisper.__file__}")
+PY
+
+echo
+echo "Server environment ready. Start it with:"
+echo "  cd '$SCRIPT_DIR'"
+echo "  .venv/bin/python server.py"

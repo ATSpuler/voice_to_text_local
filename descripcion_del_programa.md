@@ -1,53 +1,45 @@
-⏺ Descripción del Programa
+# Sistema local de voz a texto
 
-  Este es un sistema distribuido de transcripción de voz a texto que utiliza OpenAI Whisper con aceleración GPU. El sistema tiene dos componentes
-  principales:
+Sistema de dictado con el micrófono del Mac y transcripción remota mediante
+OpenAI Whisper.
 
-  Servidor (Ubuntu con GPU RTX 3060):
-  - Ejecuta el modelo Whisper "large" con CUDA
-  - API REST en el puerto 8000
-  - Procesa audio y devuelve transcripciones
+## Configuración actual
 
-  Cliente (Mac):
-  - Graba audio del micrófono usando FFmpeg
-  - Envía audio al servidor para transcripción
-  - Soporte para atajos globales (Cmd+Shift+L)
-  - Guarda transcripciones en base de datos SQLite
-  - Modo streaming para transcripción continua
+- **Servidor:** Debian, NVIDIA RTX 4090, driver 560.35.03.
+- **Acceso:** Tailscale; servidor actual `100.81.151.98`, puerto 8000.
+- **Cliente:** macOS 10.15.8 (Catalina), Python 3.9 y FFmpeg con AVFoundation.
+- **Modelo:** Whisper `turbo`; detección automática del idioma.
+- **Idioma:** la API usa `task="transcribe"`; conserva el idioma hablado y no
+  traduce al inglés.
 
-  Modificaciones de Hoy
+## Uso
 
-  Hoy trabajamos en mejorar la automatización del arranque del sistema. Los problemas que tenías:
+En el servidor, preparar el entorno y arrancar:
 
-  Problemas Identificados:
+```bash
+bash setup_server_fixed.sh
+.venv/bin/python server.py
+```
 
-  - Scripts existentes usaban puerto 5000 en lugar del correcto 8000
-  - Rutas hardcodeadas que no funcionarían en producción
-  - Sin manejo de errores ni logs
-  - Sin validación de conectividad SSH
+En el Mac, instalar `requests` en el entorno Python existente. SQLite viene con
+Python (`sqlite3`), por lo que no se necesita APSW ni PyAudio. FFmpeg debe
+incluir soporte AVFoundation y la aplicación de terminal necesita permiso para
+usar el micrófono.
 
-  Soluciones Implementadas:
+Clientes disponibles:
 
-  Creé 3 scripts robustos para producción:
+- `client_simple.py`: grabación, archivos e historial.
+- `client_simple_toggle.py`: grabación con tecla `c`; copia el texto con
+  `pbcopy`.
+- `client_streaming.py`: transcripción continua en fragmentos de 5 segundos.
 
-  1. start_voice_system.sh - Arranque principal:
-    - Valida prerrequisitos (tmux, SSH, nc)
-    - Inicia servidor remoto vía SSH en sesión tmux
-    - Espera que el puerto 8000 esté listo (30 reintentos)
-    - Inicia cliente local en sesión tmux separada
-    - Logs detallados con timestamps
-  2. stop_voice_system.sh - Parada elegante:
-    - Mata ambas sesiones tmux limpiamente
-  3. status_voice_system.sh - Monitor de estado:
-    - Verifica si cliente/servidor están ejecutándose
-    - Muestra comandos útiles
+El Mac debe poder alcanzar el servidor por Tailscale. La URL predeterminada es
+`http://100.81.151.98:8000`; se puede cambiar con `VOICE_SERVER_URL`.
 
-  Características de Producción:
+## Recuperación verificada
 
-  - Manejo robusto de errores con cleanup automático
-  - Logs organizados en directorio logs/
-  - Detección automática de entornos virtuales
-  - Rutas relativas que funcionan desde cualquier ubicación
-  - Validación completa antes de iniciar componentes
-
-  El sistema ahora es completamente confiable y listo para producción.
+El entorno del servidor está instalado con PyTorch 2.7.1+cu126, compatible con
+el driver 560 sin cambiar el driver. CUDA detecta la RTX 4090 y Whisper Turbo
+se cargó correctamente en GPU; la prueba de los endpoints de estado pasó. El
+proceso se detuvo al terminar la prueba. La grabación real aún debe comprobarse
+en el Mac con macOS Catalina.

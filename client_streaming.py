@@ -10,15 +10,17 @@ import tempfile
 import os
 import time
 import threading
-import apsw
+import sqlite3
 import datetime
 from typing import Optional
 import signal
 import sys
 import queue
 
+DEFAULT_SERVER_URL = os.environ.get("VOICE_SERVER_URL", "http://100.81.151.98:8000")
+
 class StreamingVoiceClient:
-    def __init__(self, server_url: str = "http://100.107.71.56:8000",
+    def __init__(self, server_url: str = DEFAULT_SERVER_URL,
                  chunk_duration: int = 5, output_file: str = "live_transcription.txt"):
         self.server_url = server_url.rstrip('/')
         self.chunk_duration = chunk_duration
@@ -39,8 +41,8 @@ class StreamingVoiceClient:
         # Don't exit immediately - let streaming_mode handle cleanup
     
     def init_database(self):
-        """Initialize APSW database for storing transcriptions"""
-        db = apsw.Connection(self.db_path)
+        """Initialize SQLite database for storing transcriptions"""
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS transcriptions (
@@ -52,16 +54,18 @@ class StreamingVoiceClient:
                 source TEXT DEFAULT 'streaming'
             )
         ''')
+        db.commit()
         db.close()
     
     def save_transcription(self, text: str, language: str = "unknown", duration: int = None):
         """Save transcription to database"""
-        db = apsw.Connection(self.db_path)
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             INSERT INTO transcriptions (text, language, duration, source)
             VALUES (?, ?, ?, ?)
         ''', (text, language, duration, "streaming"))
+        db.commit()
         db.close()
     
     def append_to_file(self, text: str, language: str = "unknown"):
@@ -118,7 +122,7 @@ class StreamingVoiceClient:
                 response = requests.post(
                     f"{self.server_url}/transcribe",
                     files=files,
-                    timeout=15
+                    timeout=120
                 )
             
             if response.status_code == 200:
@@ -142,7 +146,9 @@ class StreamingVoiceClient:
             if audio_file:
                 self.audio_queue.put(audio_file)
             else:
-                time.sleep(1)
+                # A device/permission error is not transient; avoid retry spam.
+                self.recording = False
+                break
         print("🎤 Recording thread stopped")
     
     def audio_processor(self):
@@ -273,9 +279,9 @@ def main():
     print("Streaming Voice-to-Text Client")
     print("Continuous recording and transcription")
     
-    server_url = input("Server URL (default: http://100.107.71.56:8000): ").strip()
+    server_url = input(f"Server URL (default: {DEFAULT_SERVER_URL}): ").strip()
     if not server_url:
-        server_url = "http://100.107.71.56:8000"
+        server_url = DEFAULT_SERVER_URL
     
     chunk_duration = input("Chunk duration in seconds (default: 5): ").strip()
     try:

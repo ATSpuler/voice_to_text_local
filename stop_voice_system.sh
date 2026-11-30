@@ -6,8 +6,8 @@
 set -euo pipefail
 
 # Configuration
-SERVER_HOST="100.107.71.56"
-SERVER_USER="al"
+SERVER_HOST="${VOICE_SERVER_HOST:-100.81.151.98}"
+SERVER_USER="${VOICE_SERVER_USER:-mmurua}"
 CLIENT_SESSION="voice_client"
 SERVER_SESSION="voice_server"
 

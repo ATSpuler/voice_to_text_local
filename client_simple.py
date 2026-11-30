@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Simple Voice-to-Text Client for macOS 10.15.7
+Simple Voice-to-Text Client for macOS Catalina
 Uses system audio recording instead of PyAudio
 """
 
@@ -9,19 +9,21 @@ import requests
 import tempfile
 import os
 import time
-import apsw
+import sqlite3
 import datetime
 from typing import Optional, List, Tuple
 
+DEFAULT_SERVER_URL = os.environ.get("VOICE_SERVER_URL", "http://100.81.151.98:8000")
+
 class SimpleVoiceClient:
-    def __init__(self, server_url: str = "http://localhost:8000", db_path: str = "transcriptions.db"):
+    def __init__(self, server_url: str = DEFAULT_SERVER_URL, db_path: str = "transcriptions.db"):
         self.server_url = server_url.rstrip('/')
         self.db_path = db_path
         self.init_database()
     
     def init_database(self):
-        """Initialize APSW database for storing transcriptions"""
-        db = apsw.Connection(self.db_path)
+        """Initialize SQLite database for storing transcriptions"""
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS transcriptions (
@@ -33,21 +35,23 @@ class SimpleVoiceClient:
                 source TEXT DEFAULT 'recording'
             )
         ''')
+        db.commit()
         db.close()
     
     def save_transcription(self, text: str, language: str = "unknown", duration: int = None, source: str = "recording"):
         """Save transcription to database"""
-        db = apsw.Connection(self.db_path)
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         cursor.execute('''
             INSERT INTO transcriptions (text, language, duration, source)
             VALUES (?, ?, ?, ?)
         ''', (text, language, duration, source))
+        db.commit()
         db.close()
     
     def get_transcriptions(self, limit: int = 20) -> List[Tuple]:
         """Get recent transcriptions from database"""
-        db = apsw.Connection(self.db_path)
+        db = sqlite3.connect(self.db_path)
         cursor = db.cursor()
         results = list(cursor.execute('''
             SELECT id, timestamp, text, language, duration, source
@@ -74,54 +78,36 @@ class SimpleVoiceClient:
             return False
     
     def record_audio_system(self, duration: int = 5) -> str:
-        """Record audio using macOS system command"""
+        """Record microphone audio with FFmpeg's macOS AVFoundation input."""
         temp_file = tempfile.NamedTemporaryFile(delete=False, suffix=".wav")
         temp_file.close()
-        
-        print(f"🎤 Recording for {duration} seconds using system audio...")
-        
-        # Use macOS built-in audio recording
         cmd = [
-            'rec', '-r', '16000', '-c', '1', temp_file.name,
-            'trim', '0', str(duration)
+            "ffmpeg", "-hide_banner", "-loglevel", "error",
+            "-f", "avfoundation", "-i", ":0",
+            "-ar", "16000", "-ac", "1", "-t", str(duration),
+            "-y", temp_file.name,
         ]
-        
+
+        print(f"🎤 Recording for {duration} seconds...")
         try:
-            # Try sox first
-            subprocess.run(cmd, check=True, capture_output=True)
-        except (subprocess.CalledProcessError, FileNotFoundError):
-            # Fallback to ffmpeg if available
-            try:
-                cmd = [
-                    'ffmpeg', '-f', 'avfoundation', '-i', ':0',
-                    '-ar', '16000', '-ac', '1', '-t', str(duration),
-                    '-y', temp_file.name
-                ]
-                print("🎤 Using FFmpeg to record from Built-in Microphone...")
-                result = subprocess.run(cmd, capture_output=True, text=True)
-                if result.returncode != 0:
-                    raise subprocess.CalledProcessError(result.returncode, cmd)
-            except (subprocess.CalledProcessError, FileNotFoundError):
-                # Last resort: use system say to create test audio
-                print("⚠️  No audio recording tools found. Creating test audio...")
-                cmd = [
-                    'say', '-o', temp_file.name.replace('.wav', '.aiff'),
-                    'This is a test recording for voice to text'
-                ]
-                subprocess.run(cmd, check=True)
-                
-                # Convert AIFF to WAV if possible
-                try:
-                    convert_cmd = [
-                        'ffmpeg', '-i', temp_file.name.replace('.wav', '.aiff'),
-                        '-ar', '16000', '-ac', '1', temp_file.name
-                    ]
-                    subprocess.run(convert_cmd, check=True, capture_output=True)
-                    os.unlink(temp_file.name.replace('.wav', '.aiff'))
-                except:
-                    # Just rename the AIFF file
-                    os.rename(temp_file.name.replace('.wav', '.aiff'), temp_file.name)
-        
+            subprocess.run(cmd, check=True, capture_output=True, text=True)
+            if os.path.getsize(temp_file.name) <= 44:
+                raise RuntimeError("FFmpeg produced an empty audio recording")
+        except FileNotFoundError as exc:
+            os.unlink(temp_file.name)
+            raise RuntimeError("FFmpeg is not installed or is not on PATH") from exc
+        except subprocess.CalledProcessError as exc:
+            os.unlink(temp_file.name)
+            detail = (exc.stderr or "").strip()
+            raise RuntimeError(
+                "FFmpeg could not record from the microphone. Check AVFoundation "
+                "support, device :0, and macOS microphone permission. " + detail
+            ) from exc
+        except Exception:
+            if os.path.exists(temp_file.name):
+                os.unlink(temp_file.name)
+            raise
+
         print("✅ Recording completed")
         return temp_file.name
     
@@ -132,7 +118,7 @@ class SimpleVoiceClient:
             return None
         return file_path
     
-    def transcribe_file(self, audio_file_path: str) -> Optional[str]:
+    def transcribe_file(self, audio_file_path: str) -> Optional[Tuple[str, str]]:
         """Send audio file to server for transcription"""
         try:
             print("📤 Sending audio to server...")
@@ -142,7 +128,7 @@ class SimpleVoiceClient:
                 response = requests.post(
                     f"{self.server_url}/transcribe",
                     files=files,
-                    timeout=30
+                    timeout=120
                 )
             
             if response.status_code == 200:
@@ -161,7 +147,7 @@ class SimpleVoiceClient:
     
     def interactive_mode(self):
         """Interactive mode with simplified recording"""
-        print("🎙️  Simple Voice-to-Text Client (macOS 10.15.7)")
+        print("🎙️  Simple Voice-to-Text Client (macOS Catalina)")
         print("Commands:")
         print("  'r' = record audio")
         print("  'f' = transcribe file") 
@@ -222,20 +208,20 @@ class SimpleVoiceClient:
                 print("Unknown command. Use 'r', 'f', 'h', 't', or 'q'")
 
 def main():
-    print("Simple Voice-to-Text Client for macOS 10.15.7")
+    print("Simple Voice-to-Text Client for macOS 10.15.8")
     print("This version works without PyAudio compilation issues")
     
-    server_url = input("Server URL (default: http://100.107.71.56:8000): ").strip()
+    server_url = input(f"Server URL (default: {DEFAULT_SERVER_URL}): ").strip()
     if not server_url:
-        server_url = "http://100.107.71.56:8000"
+        server_url = DEFAULT_SERVER_URL
     
     client = SimpleVoiceClient(server_url)
     
     # Test server first
     if not client.test_server_connection():
         print("Cannot connect to server. Make sure:")
-        print("1. Server is running: ssh al@100.107.71.56")
-        print("2. Run: cd voice_to_text_local && source venv/bin/activate && python server.py")
+        print("1. Confirm the server is reachable over Tailscale")
+        print("2. Start server.py from this project's server environment")
         return
     
     client.interactive_mode()

@@ -9,13 +9,15 @@ set -euo pipefail  # Exit on error, undefined vars, pipe failures
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOG_DIR="${SCRIPT_DIR}/logs"
 LOG_FILE="${LOG_DIR}/startup_$(date +%Y%m%d_%H%M%S).log"
-SERVER_HOST="100.107.71.56"
-SERVER_PORT="8000"
-SERVER_USER="al"
-SERVER_PATH="voice_to_text_local"
+SERVER_HOST="${VOICE_SERVER_HOST:-100.81.151.98}"
+SERVER_PORT="${VOICE_SERVER_PORT:-8000}"
+SERVER_USER="${VOICE_SERVER_USER:-mmurua}"
+SERVER_PATH="${VOICE_SERVER_PATH:-/home/mmurua/scratch/voice_to_text_local}"
+VOICE_SERVER_URL="${VOICE_SERVER_URL:-http://${SERVER_HOST}:${SERVER_PORT}}"
+export VOICE_SERVER_URL
 CLIENT_SESSION="voice_client"
 SERVER_SESSION="voice_server"
-MAX_RETRIES=30
+MAX_RETRIES=180
 RETRY_INTERVAL=2
 
 # Colors for output
@@ -94,10 +96,8 @@ start_server() {
 
     # Start new server session
     ssh "${SERVER_USER}@${SERVER_HOST}" "
-        cd ${SERVER_PATH} &&
-        tmux new-session -d -s ${SERVER_SESSION} &&
-        tmux send-keys -t ${SERVER_SESSION} 'source venv/bin/activate' Enter &&
-        tmux send-keys -t ${SERVER_SESSION} 'python server.py' Enter
+        cd '${SERVER_PATH}' &&
+        tmux new-session -d -s ${SERVER_SESSION} '.venv/bin/python server.py'
     "
 
     if [ $? -eq 0 ]; then
