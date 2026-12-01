@@ -43,10 +43,70 @@ and `"gpu_available": true`. To select a different model or device, set
 
 ## Native Mac app
 
-The native Catalina app is not built yet. The implementation/build handoff for
-an app launched from Spotlight is in [`MACOS_NATIVE_APP_PLAN.md`](MACOS_NATIVE_APP_PLAN.md).
-The existing Python clients remain available until that app is built and
-accepted on the Mac.
+The native client in [`macos/`](macos/) targets macOS 10.15 and Intel x86_64.
+It uses AppKit, AVFoundation, URLSession, and Carbon directly; it does not need
+Python, FFmpeg, PyAudio, APSW, pip, or Hammerspoon at runtime.
+
+Build, ad-hoc sign, and install it with the Apple Command Line Tools already on
+the Catalina Mac:
+
+```bash
+cd /Users/al/voice_to_text_local
+./macos/build_and_install.sh
+```
+
+The script installs `~/Applications/Voice to Text.app` and registers it with
+Launch Services. If the former AppleScript `VoiceToText.app` is present, the
+installer preserves it as `~/Applications/VoiceToText.app.disabled` so Catalina
+cannot confuse the two clients in Spotlight. Launch the native app with
+**Cmd+Space**, search for **Voice to Text** (with spaces), and press Enter. It
+runs as a `VTT` menu-bar item; Spotlight keeps its normal Cmd+Space shortcut.
+
+Use **Cmd+Shift+L** to start recording, speak, then use **Cmd+Shift+L** again to
+stop and transcribe. Leave the destination text field focused. The app records
+a temporary 16 kHz mono PCM WAV, sends multipart field `audio` to
+`/transcribe`, copies the returned text to the clipboard, and pastes it into
+the app that was focused when recording began. Audio is removed after success
+or failure. Whisper auto-detects the language and the app does not request
+translation.
+
+On first use, allow microphone access. For automatic paste, also enable
+**Voice to Text** under **System Preferences → Security & Privacy → Privacy →
+Accessibility**. Without Accessibility permission, the result remains on the
+clipboard and the app reports **Copied — press Cmd+V**.
+
+The server defaults to `http://100.81.151.98:8000`. Change it from the `VTT`
+menu with **Server Settings…**; the value is stored in `UserDefaults`, so it is
+available when Spotlight launches the app. **Accessibility Setup…** opens the
+corresponding Catalina privacy pane. Build without installing, when useful for
+verification, with:
+
+```bash
+./macos/build_and_install.sh --build-only
+```
+
+If the server is reachable only through an SSH jump host, configure the app's
+managed tunnel without committing those site-specific values to the repository:
+
+```bash
+./macos/configure_ssh_tunnel.sh \
+  JUMP_USER@JUMP_HOST DESTINATION_USER@DESTINATION_HOST \
+  /absolute/path/to/voice_to_text_local 18000 8000
+```
+
+Relaunch the app afterward. It will use the system `/usr/bin/ssh` in batch mode,
+start `server.py` in a `voice_server_native` tmux session when needed, create a
+localhost forward, and wait for the Whisper health endpoint before accepting a
+recording. It monitors the connection and reconnects automatically if the SSH
+forward disappears. This requires existing key-based SSH access; the app never
+stores an SSH password. Run `./macos/configure_ssh_tunnel.sh --disable` to
+return to the direct server URL.
+
+If recording, upload, or paste fails, open the `VTT` menu for the current
+status and last successful result. The app does not display macOS notification
+banners; `VTT COPY` means the result is on the clipboard for manual Cmd+V, and
+`VTT !` means the menu contains an error. Network requests allow up to 120 seconds.
+The existing Python clients and `transcriptions.db` remain unchanged.
 
 ## Set up the Mac Python client
 
