@@ -1,19 +1,22 @@
 # Voice-to-Text Local
 
-A Mac records speech and sends it over Tailscale to a Whisper server. Whisper
-returns a transcription in the language spoken; this is dictation, not a
+A Mac records speech and sends it to a private Whisper server. Whisper returns
+a transcription in the language spoken; this is dictation, not a
 voice-to-voice assistant or translation service.
 
 ## Current deployment
 
-- **Server:** Debian, RTX 4090, NVIDIA driver 560.35.03; current Tailscale IP
-  `100.81.151.98`, API port `8000`.
-- **Client:** macOS 10.15.8 (Catalina), Python 3.9 and FFmpeg with AVFoundation.
+- **Server:** Debian, RTX 4090, NVIDIA driver 560.35.03, API port `8000`.
+- **Client:** native Swift/AppKit menu-bar app on macOS 10.15.8 Catalina,
+  Intel x86_64.
+- **Network path:** Mac → Tailscale jump host → FortiVPN → Debian server. The
+  Debian server is not directly reachable from the Mac's Tailscale network.
 - **Model:** Whisper `turbo` by default. Language is auto-detected.
 
-The old server address `100.107.71.56` is not reachable from the current
-server. The clients now default to the current Tailscale IP; override it with
-`VOICE_SERVER_URL` if the server address changes.
+The native app manages an SSH ProxyJump and exposes the server locally at
+`http://127.0.0.1:18000`. Site-specific SSH hosts and usernames are stored in
+the Mac's `UserDefaults`, not in this repository. Port `8000` remains private;
+it is not exposed directly to the Mac or the public internet.
 
 ## Set up and start the server
 
@@ -45,7 +48,17 @@ and `"gpu_available": true`. To select a different model or device, set
 
 The native client in [`macos/`](macos/) targets macOS 10.15 and Intel x86_64.
 It uses AppKit, AVFoundation, URLSession, and Carbon directly; it does not need
-Python, FFmpeg, PyAudio, APSW, pip, or Hammerspoon at runtime.
+AppleScript, Python, FFmpeg, PyAudio, APSW, pip, Hammerspoon, or Terminal at
+runtime.
+
+Runtime responsibilities are deliberately separated:
+
+- **Native Mac runtime:** Apple system frameworks and `/usr/bin/ssh`. The SSH
+  process supplies the current private-network tunnel.
+- **Build only:** the Xcode Command Line Tools compile and ad-hoc sign the app;
+  they are not involved in everyday dictation.
+- **Debian server:** Python, the Whisper model, CUDA/PyTorch, `curl`, and `tmux`.
+  These run remotely and are not Mac client dependencies.
 
 Build, ad-hoc sign, and install it with the Apple Command Line Tools already on
 the Catalina Mac:
@@ -75,18 +88,21 @@ On first use, allow microphone access. For automatic paste, also enable
 Accessibility**. Without Accessibility permission, the result remains on the
 clipboard and the app reports **Copied — press Cmd+V**.
 
-The server defaults to `http://100.81.151.98:8000`. Change it from the `VTT`
-menu with **Server Settings…**; the value is stored in `UserDefaults`, so it is
-available when Spotlight launches the app. **Accessibility Setup…** opens the
-corresponding Catalina privacy pane. Build without installing, when useful for
-verification, with:
+For a direct-server installation, the app's source default is
+`http://100.81.151.98:8000`. The current deployment enables the managed tunnel,
+which overrides that URL with `http://127.0.0.1:18000`. Settings are stored in
+`UserDefaults`, so Spotlight launches do not depend on shell environment
+variables. **Server Settings…** edits the direct URL, and **Accessibility
+Setup…** opens the corresponding Catalina privacy pane. Build without
+installing, when useful for verification, with:
 
 ```bash
 ./macos/build_and_install.sh --build-only
 ```
 
-If the server is reachable only through an SSH jump host, configure the app's
-managed tunnel without committing those site-specific values to the repository:
+The current server is reachable only through an SSH jump host. Configure the
+app's managed tunnel without committing those site-specific values to the
+repository:
 
 ```bash
 ./macos/configure_ssh_tunnel.sh \
@@ -108,7 +124,11 @@ banners; `VTT COPY` means the result is on the clipboard for manual Cmd+V, and
 `VTT !` means the menu contains an error. Network requests allow up to 120 seconds.
 The existing Python clients and `transcriptions.db` remain unchanged.
 
-## Set up the Mac Python client
+## Legacy Mac Python clients (optional)
+
+The existing Python clients and database are retained for compatibility and
+development, but `Voice to Text.app` does not invoke or depend on them. They
+require their own Python/FFmpeg setup and a reachable HTTP endpoint.
 
 Use the existing Python 3.9 environment, and install only the HTTP dependency:
 
@@ -127,10 +147,11 @@ ffmpeg -f avfoundation -list_devices true -i ""
 macOS may require microphone permission for Terminal (or the app launching the
 client) under **System Preferences → Security & Privacy → Microphone**.
 
-Configure the current server address if needed:
+With the native app's managed tunnel running, legacy clients can use its local
+forward. Otherwise, establish an equivalent SSH forward first:
 
 ```bash
-export VOICE_SERVER_URL='http://100.81.151.98:8000'
+export VOICE_SERVER_URL='http://127.0.0.1:18000'
 ```
 
 Then run one of:
@@ -159,4 +180,4 @@ spoken: the API explicitly requests Whisper's `transcribe` task, not `translate`
   `language`, and Whisper segments
 
 The service has no API authentication. Keep port 8000 off the public internet
-and restrict access to trusted LAN/Tailscale peers with the host firewall.
+and access it only through the private network and SSH tunnel.
