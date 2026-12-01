@@ -10,6 +10,7 @@ SERVER_HOST="${VOICE_SERVER_HOST:-100.81.151.98}"
 SERVER_USER="${VOICE_SERVER_USER:-mmurua}"
 CLIENT_SESSION="voice_client"
 SERVER_SESSION="voice_server"
+NATIVE_SERVER_SESSION="voice_server_native"
 
 # Colors
 RED='\033[0;31m'
@@ -32,12 +33,19 @@ else
     log_warn "Client session not found"
 fi
 
-# Stop server
-if ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null"; then
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux kill-session -t ${SERVER_SESSION}"
-    log_success "Server session stopped"
-else
-    log_warn "Server session not found"
+# Stop only this project's two known tmux sessions.  Do not match or kill
+# unrelated Python/GPU processes on the shared server.
+server_stopped=false
+for session in "${SERVER_SESSION}" "${NATIVE_SERVER_SESSION}"; do
+    if ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${session} 2>/dev/null"; then
+        ssh "${SERVER_USER}@${SERVER_HOST}" "tmux kill-session -t ${session}"
+        log_success "Server session '${session}' stopped"
+        server_stopped=true
+    fi
+done
+
+if [ "${server_stopped}" = false ]; then
+    log_warn "Server sessions not found"
 fi
 
 log_success "Voice-to-Text System stopped"

@@ -36,6 +36,13 @@ Clientes disponibles:
 El Mac debe poder alcanzar el servidor por Tailscale. La URL predeterminada es
 `http://100.81.151.98:8000`; se puede cambiar con `VOICE_SERVER_URL`.
 
+Cuando la app nativa administra la conexión SSH, usa exclusivamente la sesión
+tmux `voice_server_native`. La inicia como máximo una vez durante cada ejecución
+de la app y la detiene al elegir **Quit Voice to Text**. Si el proceso se mata
+desde el servidor, la app no lo vuelve a iniciar; para arrancarlo otra vez hay
+que cerrar y abrir la app de forma explícita. Los procesos iniciados manualmente
+o por otros usuarios no se detienen desde la app.
+
 ## Recuperación verificada
 
 El entorno del servidor está instalado con PyTorch 2.7.1+cu126, compatible con

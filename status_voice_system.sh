@@ -11,6 +11,7 @@ SERVER_PORT="${VOICE_SERVER_PORT:-8000}"
 SERVER_USER="${VOICE_SERVER_USER:-mmurua}"
 CLIENT_SESSION="voice_client"
 SERVER_SESSION="voice_server"
+NATIVE_SERVER_SESSION="voice_server_native"
 
 # Colors
 RED='\033[0;31m'
@@ -32,8 +33,9 @@ check_server() {
     local server_running=false
     local port_open=false
 
-    # Check if server tmux session exists
-    if ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null"; then
+    # Either the shell launcher or native app may own the project server.
+    if ssh "${SERVER_USER}@${SERVER_HOST}" \
+        "tmux has-session -t ${SERVER_SESSION} 2>/dev/null || tmux has-session -t ${NATIVE_SERVER_SESSION} 2>/dev/null"; then
         server_running=true
     fi
 

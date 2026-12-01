@@ -67,6 +67,10 @@ final class ManagedSSHTunnel {
     private var stopped = false
     private var ready = false
     private var consecutiveHealthFailures = 0
+    // A client launch gets one opportunity to start its dedicated tmux
+    // session.  Once that session has been killed, reconnecting the tunnel
+    // must never bring the GPU workload back on its own.
+    private var mayBootstrapRemoteServer = true
 
     init(configuration: Configuration) {
         self.configuration = configuration
@@ -75,6 +79,7 @@ final class ManagedSSHTunnel {
     func start() {
         stopped = false
         ready = false
+        mayBootstrapRemoteServer = true
         retryWorkItem?.cancel()
         retryWorkItem = nil
         monitorWorkItem?.cancel()
@@ -84,13 +89,19 @@ final class ManagedSSHTunnel {
 
     private func beginConnectionAttempt() {
         guard !stopped else { return }
+        let canBootstrap = mayBootstrapRemoteServer
+        mayBootstrapRemoteServer = false
         onStatus?("Checking SSH tunnel…")
         probeHealth { [weak self] healthy in
             guard let self = self, !self.stopped else { return }
             if healthy {
                 self.markReady()
-            } else {
+            } else if canBootstrap {
                 self.bootstrapRemoteServer()
+            } else {
+                // Reconnect only the SSH tunnel.  In particular, do not
+                // restart Whisper after an administrator or user kills it.
+                self.startTunnel()
             }
         }
     }
@@ -106,12 +117,18 @@ final class ManagedSSHTunnel {
 
         if let process = bootstrapProcess, process.isRunning {
             process.terminate()
+            process.waitUntilExit()
         }
         if let process = tunnelProcess, process.isRunning {
             process.terminate()
         }
         bootstrapProcess = nil
         tunnelProcess = nil
+
+        // Always clean up the app-specific session.  This also closes the
+        // small race where Quit arrives while the bootstrap SSH command is
+        // still finishing on the remote machine.
+        stopManagedRemoteServer()
     }
 
     private func bootstrapRemoteServer() {
@@ -121,8 +138,8 @@ final class ManagedSSHTunnel {
         let projectPath = shellQuote(configuration.remoteProjectPath)
         let serverCommand = shellQuote(".venv/bin/python server.py")
         let remoteCommand = "cd \(projectPath) && " +
-            "if curl --silent --fail --max-time 2 \(healthURL) >/dev/null 2>&1; then exit 0; fi; " +
             "if tmux has-session -t voice_server_native 2>/dev/null; then exit 0; fi; " +
+            "if curl --silent --fail --max-time 2 \(healthURL) >/dev/null 2>&1; then exit 0; fi; " +
             "tmux new-session -d -s voice_server_native \(serverCommand)"
 
         let process = Process()
@@ -157,6 +174,26 @@ final class ManagedSSHTunnel {
         } catch {
             bootstrapProcess = nil
             failAndRetry("Could not run /usr/bin/ssh: \(error.localizedDescription)")
+        }
+    }
+
+    private func stopManagedRemoteServer() {
+        let process = Process()
+        process.launchPath = "/usr/bin/ssh"
+        process.arguments = commonSSHArguments() + [
+            configuration.destinationTarget,
+            "tmux kill-session -t voice_server_native 2>/dev/null || true",
+        ]
+        process.standardOutput = Pipe()
+        process.standardError = Pipe()
+
+        // applicationWillTerminate is synchronous.  Waiting here ensures the
+        // app-owned GPU process is actually stopped before the client exits.
+        do {
+            try process.run()
+            process.waitUntilExit()
+        } catch {
+            // Shutdown is best-effort when SSH itself is unavailable.
         }
     }
 
