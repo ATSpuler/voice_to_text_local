@@ -124,23 +124,17 @@ final class ManagedSSHTunnel {
         }
         bootstrapProcess = nil
         tunnelProcess = nil
-
-        // Always clean up the app-specific session.  This also closes the
-        // small race where Quit arrives while the bootstrap SSH command is
-        // still finishing on the remote machine.
-        stopManagedRemoteServer()
     }
 
     private func bootstrapRemoteServer() {
         onStatus?("Starting remote transcription server…")
 
-        let healthURL = "http://127.0.0.1:\(configuration.remotePort)/"
-        let projectPath = shellQuote(configuration.remoteProjectPath)
-        let serverCommand = shellQuote(".venv/bin/python server.py")
-        let remoteCommand = "cd \(projectPath) && " +
-            "if tmux has-session -t voice_server_native 2>/dev/null; then exit 0; fi; " +
-            "if curl --silent --fail --max-time 2 \(healthURL) >/dev/null 2>&1; then exit 0; fi; " +
-            "tmux new-session -d -s voice_server_native \(serverCommand)"
+        // Start the supervised shared service, never a tmux copy.  A tmux
+        // `server.py` is invisible to systemd, holds the model forever and
+        // blocks `voice-stt.service` from binding the port; it also pulls in
+        // nothing else, so this can never start VtV's stack.
+        let remoteCommand = "XDG_RUNTIME_DIR=/run/user/$(id -u) " +
+            "systemctl --user start voice-stt.service"
 
         let process = Process()
         let standardError = Pipe()
@@ -174,26 +168,6 @@ final class ManagedSSHTunnel {
         } catch {
             bootstrapProcess = nil
             failAndRetry("Could not run /usr/bin/ssh: \(error.localizedDescription)")
-        }
-    }
-
-    private func stopManagedRemoteServer() {
-        let process = Process()
-        process.launchPath = "/usr/bin/ssh"
-        process.arguments = commonSSHArguments() + [
-            configuration.destinationTarget,
-            "tmux kill-session -t voice_server_native 2>/dev/null || true",
-        ]
-        process.standardOutput = Pipe()
-        process.standardError = Pipe()
-
-        // applicationWillTerminate is synchronous.  Waiting here ensures the
-        // app-owned GPU process is actually stopped before the client exits.
-        do {
-            try process.run()
-            process.waitUntilExit()
-        } catch {
-            // Shutdown is best-effort when SSH itself is unavailable.
         }
     }
 
