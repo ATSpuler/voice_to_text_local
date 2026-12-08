@@ -2,7 +2,9 @@
 Description=Shared Whisper STT API (faster-whisper, used by VtV and the Mac clients)
 Documentation=file://%h/scratch/voice_to_text_local/README.md
 # Deliberately not enabled at boot: this is a shared GPU box. Link/start it on
-# demand with the stack, and stop it when the VRAM is needed.
+# demand with the stack. The process stays up so clients see a live endpoint,
+# but it drops the model after VOICE_MODEL_IDLE_SECONDS without real work and
+# returns the VRAM (measured 1888 → 384 MiB; the CUDA context goes on exit).
 StartLimitIntervalSec=300
 StartLimitBurst=3
 
@@ -12,6 +14,10 @@ WorkingDirectory=%h/scratch/voice_to_text_local
 Environment=VOICE_MODEL=large-v3
 Environment=VOICE_HOST=0.0.0.0
 Environment=VOICE_PORT=8000
+# Drop the model (not the process) after 5 min without a transcription or a
+# keepalive probe. VtV probes /health every 60 s while it runs, so VtV turns
+# stay warm; a client left open does not hold the GPU.
+Environment=VOICE_MODEL_IDLE_SECONDS=300
 Environment=PYTHONUNBUFFERED=1
 ExecStart=%h/scratch/voice_to_text_local/.venv/bin/python %h/scratch/voice_to_text_local/server.py
 Restart=on-failure

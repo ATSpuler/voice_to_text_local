@@ -16,7 +16,6 @@ SERVER_PATH="${VOICE_SERVER_PATH:-/home/mmurua/scratch/voice_to_text_local}"
 VOICE_SERVER_URL="${VOICE_SERVER_URL:-http://${SERVER_HOST}:${SERVER_PORT}}"
 export VOICE_SERVER_URL
 CLIENT_SESSION="voice_client"
-SERVER_SESSION="voice_server"
 MAX_RETRIES=180
 RETRY_INTERVAL=2
 
@@ -47,8 +46,8 @@ cleanup_on_error() {
     # Kill tmux sessions if they exist
     tmux has-session -t "${CLIENT_SESSION}" 2>/dev/null && tmux kill-session -t "${CLIENT_SESSION}"
 
-    # Try to kill server session on remote
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
+    # The server is systemd-managed; leave it alone. It unloads its own model
+    # when idle, so a failed client start must not interrupt VtV.
 
     exit 1
 }
@@ -99,19 +98,14 @@ start_server() {
         return 0
     fi
 
-    # Kill existing server session if it exists
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
-
-    # Start new server session
-    ssh "${SERVER_USER}@${SERVER_HOST}" "
-        cd '${SERVER_PATH}' &&
-        tmux new-session -d -s ${SERVER_SESSION} '.venv/bin/python server.py'
-    "
-
-    if [ $? -eq 0 ]; then
-        log_success "Server session started"
+    # Start the systemd unit, never a tmux copy: only the unit is supervised,
+    # unloads its model when idle, and returns the GPU. A tmux copy would be
+    # invisible to systemd and hold the model forever.
+    if ssh "${SERVER_USER}@${SERVER_HOST}" \
+        'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user start voice-stt.service'; then
+        log_success "voice-stt.service started"
     else
-        log_error "Failed to start server session"
+        log_error "Failed to start voice-stt.service"
         exit 1
     fi
 }
@@ -137,7 +131,9 @@ wait_for_server() {
 
     # Get server logs for debugging
     log_info "Fetching server logs for debugging..."
-    ssh "${SERVER_USER}@${SERVER_HOST}" "tmux capture-pane -t ${SERVER_SESSION} -p" 2>/dev/null || log_warn "Could not fetch server logs"
+    ssh "${SERVER_USER}@${SERVER_HOST}" \
+        'XDG_RUNTIME_DIR=/run/user/$(id -u) journalctl --user -u voice-stt.service -n 20 --no-pager' \
+        2>/dev/null || log_warn "Could not fetch server logs"
 
     exit 1
 }
@@ -181,7 +177,7 @@ show_status() {
     echo
     echo "Commands:"
     echo "  View client: tmux attach-session -t ${CLIENT_SESSION}"
-    echo "  View server logs: ssh ${SERVER_USER}@${SERVER_HOST} 'tmux attach-session -t ${SERVER_SESSION}'"
+    echo "  View server logs: ssh ${SERVER_USER}@${SERVER_HOST} 'journalctl --user -u voice-stt.service -f'"
     echo "  Stop system: ./stop_voice_system.sh"
     echo
     log_success "Voice-to-Text System started successfully!"

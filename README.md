@@ -85,7 +85,8 @@ Benefits on this box:
 - one model in VRAM instead of two, and one CUDA context instead of two;
 - one serialized inference queue, so Mac dictation and VtV turns cannot
   time-slice two models;
-- a single warm model, so neither side pays a cold load on its first request.
+- a single model, loaded while either side is active and dropped when idle
+  (see below), so neither side pays a cold load on its first request.
 
 Measured on the RTX 4090 with a 4.1 s clip: the previous openai-whisper server
 used ~5.3 GB of VRAM and 1.4 s; faster-whisper `large-v3` uses ~1.9 GB and
@@ -100,10 +101,21 @@ systemctl --user start voice-stt.service
 systemctl --user status voice-stt.service
 ```
 
-`start_voice_system.sh` checks the health endpoint first and skips starting a
-duplicate server when one is already answering. `stop_voice_system.sh` still
-only stops the tmux-managed server, so it does not stop a systemd-managed
-shared service.
+`start_voice_system.sh` checks the health endpoint first, then starts
+`voice-stt.service` (never a tmux copy, which would be invisible to systemd
+and hold the model forever). `stop_voice_system.sh` stops the unit first, then
+any legacy tmux session.
+
+### Idle unload
+
+The unit loads the model at startup and drops it — not the process — after
+`VOICE_MODEL_IDLE_SECONDS` without work (the installed unit sets 300). That
+returns ~1.5 GiB of the ~1.9 GiB; the remaining CUDA context (~0.4 GB) goes
+only when the process exits. The next transcription reloads in ~4 s, and
+`GET /` keeps answering with `model_loaded: false`, so a client that polls the
+status page does not keep the GPU allocated. Only `/transcribe*` and `/health`
+count as work; VtV probes `/health` every 60 s, so its turns stay warm, while
+an open-but-unused Mac client does not.
 
 ## Native Mac app
 

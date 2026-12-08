@@ -13,8 +13,10 @@ for rollback.
 from __future__ import annotations
 
 import asyncio
+import gc
 import os
 import tempfile
+import time
 from contextlib import asynccontextmanager
 from threading import Lock
 from typing import Optional
@@ -31,6 +33,12 @@ model = None
 loaded = {"model": None, "device": None, "compute_type": None}
 gpu_count = 0
 inference_lock = Lock()
+# Seconds without a real request (transcribe or the keepalive probe) before the
+# model is dropped and its VRAM returned. 0 keeps the old always-resident
+# behaviour; the shared unit sets 300. The process stays up so clients that
+# poll GET / do not see a dead server.
+IDLE_SECONDS = float(os.environ.get("VOICE_MODEL_IDLE_SECONDS", "0") or 0)
+last_use = time.monotonic()
 
 
 def _cuda_device_count() -> int:
@@ -93,10 +101,51 @@ def load_model() -> None:
     print(f"Model loaded successfully on {device}", flush=True)
 
 
+def _drop_model_locked() -> None:
+    """Drop the model while holding ``inference_lock``, returning its VRAM.
+
+    CTranslate2 keeps its CUDA context (~0.4 GB) until the process exits, so
+    this frees the bulk of the footprint, not all of it. The next request
+    reloads (measured 4.0 s) instead of failing.
+    """
+    global model
+    if model is None:
+        return
+    model = None
+    loaded["model"] = None
+    gc.collect()
+    print("Idle: model unloaded, VRAM released", flush=True)
+
+
+async def _idle_loop() -> None:
+    """Drop the model after ``IDLE_SECONDS`` without work; keep the process."""
+    interval = max(1.0, min(15.0, IDLE_SECONDS / 4))
+    while True:
+        await asyncio.sleep(interval)
+        if model is None or time.monotonic() - last_use < IDLE_SECONDS:
+            continue
+        # Never pull the rug out from under an in-flight transcription.
+        if not inference_lock.acquire(blocking=False):
+            continue
+        try:
+            if model is not None and time.monotonic() - last_use >= IDLE_SECONDS:
+                _drop_model_locked()
+        finally:
+            inference_lock.release()
+
+
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     load_model()
-    yield
+    task = None
+    if IDLE_SECONDS > 0:
+        task = asyncio.create_task(_idle_loop())
+        print(f"Idle unload after {IDLE_SECONDS:.0f}s without work", flush=True)
+    try:
+        yield
+    finally:
+        if task is not None:
+            task.cancel()
 
 
 app = FastAPI(title="Shared Whisper STT", version="0.3.0", lifespan=lifespan)
@@ -109,6 +158,31 @@ app.add_middleware(
 )
 
 
+@app.middleware("http")
+async def _touch(request: Request, call_next):
+    """Only real work and the keepalive probe keep the model warm.
+
+    ``GET /`` is the status page the Mac clients poll every ~10 s. Counting it
+    would pin the GPU for as long as any client stays open, which is exactly
+    the leak this timer exists to prevent.
+    """
+    global last_use
+    path = request.url.path
+    counted = path == "/health" or path.startswith("/transcribe")
+    if counted:
+        last_use = time.monotonic()
+    response = await call_next(request)
+    if counted:
+        last_use = time.monotonic()
+    return response
+
+
+@app.get("/health")
+async def health():
+    """Liveness probe for clients that will use the model next (VtV)."""
+    return {"status": "ok", "model_loaded": model is not None}
+
+
 def _run(
     audio,
     language: Optional[str],
@@ -116,15 +190,17 @@ def _run(
     vad_filter: bool,
 ):
     """Transcribe one clip and return text, language and gate metadata."""
-    if model is None:
-        raise RuntimeError("Model not loaded")
-
     if isinstance(audio, np.ndarray):
         audio = np.ascontiguousarray(audio, dtype=np.float32)
         if audio.size == 0:
             return _empty_result(language)
 
     with inference_lock:
+        if model is None:
+            # The idle timer dropped it; pay the reload here (≈4 s) rather
+            # than failing. VtV warms STT at startup and the Mac clients allow
+            # 120 s per POST, so both absorb it.
+            load_model()
         segments, info = model.transcribe(
             audio,
             language=language or None,
@@ -227,8 +303,6 @@ async def transcribe_audio(
     The multipart contract is unchanged: field ``audio``. The response keeps
     ``text``, ``language`` and ``segments`` and adds the gate metadata.
     """
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
     content_type = audio.content_type or ""
     if not (content_type.startswith("audio/") or content_type == "application/octet-stream"):
         raise HTTPException(status_code=400, detail="File must be audio format")
@@ -274,8 +348,6 @@ async def transcribe_pcm(
     The sample rate must be 16000: Whisper's frontend is fixed at 16 kHz and
     silently resampling here would hide a client bug.
     """
-    if model is None:
-        raise HTTPException(status_code=503, detail="Model not loaded")
     if sample_rate != 16000:
         raise HTTPException(
             status_code=400, detail="sample_rate must be 16000 for Whisper"

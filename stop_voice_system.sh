@@ -33,6 +33,13 @@ else
     log_warn "Client session not found"
 fi
 
+# The shared service is systemd-managed. Stopping the unit frees the model
+# now; the tmux sessions below are the legacy launcher and may not exist.
+if ssh "${SERVER_USER}@${SERVER_HOST}" \
+    'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop voice-stt.service' 2>/dev/null; then
+    log_success "voice-stt.service stopped"
+fi
+
 # Stop only this project's two known tmux sessions.  Do not match or kill
 # unrelated Python/GPU processes on the shared server.
 server_stopped=false
