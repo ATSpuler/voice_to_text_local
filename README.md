@@ -111,7 +111,9 @@ any legacy tmux session.
 The unit loads the model at startup and drops it — not the process — after
 `VOICE_MODEL_IDLE_SECONDS` without work (the installed unit sets 300). That
 returns ~1.5 GiB of the ~1.9 GiB; the remaining CUDA context (~0.4 GB) goes
-only when the process exits. The next transcription reloads in ~4 s, and
+only when the process exits. Dropping the model also asks glibc to return the
+freed host heap (`malloc_trim`): without it RSS settled at 5.0 GB after two
+reload cycles, with it at 0.6 GB. The next transcription reloads in ~4 s, and
 `GET /` keeps answering with `model_loaded: false`, so a client that polls the
 status page does not keep the GPU allocated. Only `/transcribe*` and `/health`
 count as work; VtV probes `/health` every 60 s, so its turns stay warm, while

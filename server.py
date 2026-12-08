@@ -101,6 +101,22 @@ def load_model() -> None:
     print(f"Model loaded successfully on {device}", flush=True)
 
 
+def _trim_heap() -> None:
+    """Return freed heap pages to the OS after a model drop.
+
+    CTranslate2 allocates the host copy of the weights with malloc. Dropping
+    the model frees them, but glibc keeps the arenas, so RSS stays high and the
+    next load allocates a second generation (measured 1.7 -> 5.0 GB over two
+    cycles). ``malloc_trim`` is glibc-specific and a no-op elsewhere.
+    """
+    try:
+        import ctypes
+
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:  # noqa: BLE001 - not glibc, nothing to trim
+        pass
+
+
 def _drop_model_locked() -> None:
     """Drop the model while holding ``inference_lock``, returning its VRAM.
 
@@ -114,6 +130,7 @@ def _drop_model_locked() -> None:
     model = None
     loaded["model"] = None
     gc.collect()
+    _trim_heap()
     print("Idle: model unloaded, VRAM released", flush=True)
 
 
