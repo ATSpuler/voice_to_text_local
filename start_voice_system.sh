@@ -91,6 +91,14 @@ check_prerequisites() {
 start_server() {
     log_info "Starting server on ${SERVER_HOST}..."
 
+    # A systemd-managed shared server (voice-stt.service) may already be up;
+    # starting a tmux copy would fail with "address already in use" and could
+    # interrupt VtV's STT mid-turn.
+    if curl -fsS --max-time 3 "http://${SERVER_HOST}:${SERVER_PORT}/" >/dev/null 2>&1; then
+        log_success "Server already answering on ${SERVER_HOST}:${SERVER_PORT}; leaving it running"
+        return 0
+    fi
+
     # Kill existing server session if it exists
     ssh "${SERVER_USER}@${SERVER_HOST}" "tmux has-session -t ${SERVER_SESSION} 2>/dev/null && tmux kill-session -t ${SERVER_SESSION}" 2>/dev/null || true
 

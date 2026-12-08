@@ -1,14 +1,17 @@
 # Sistema local de voz a texto
 
 Sistema de dictado con el micrófono del Mac y transcripción remota mediante
-OpenAI Whisper.
+Whisper (faster-whisper / CTranslate2). El mismo servidor sirve de backend STT
+para VtV, de modo que la GPU mantiene un solo modelo.
 
 ## Configuración actual
 
 - **Servidor:** Debian, NVIDIA RTX 4090, driver 560.35.03.
 - **Acceso:** Tailscale; servidor actual `100.81.151.98`, puerto 8000.
 - **Cliente:** macOS 10.15.8 (Catalina), Python 3.9 y FFmpeg con AVFoundation.
-- **Modelo:** Whisper `turbo`; detección automática del idioma.
+- **Modelo:** Whisper `large-v3` con faster-whisper, `int8_float16` en CUDA;
+  detección automática del idioma. `VOICE_MODEL=turbo` está disponible pero
+  rompe la compuerta F1 de VtV con ruido real.
 - **Idioma:** la API usa `task="transcribe"`; conserva el idioma hablado y no
   traduce al inglés.
 
@@ -45,8 +48,9 @@ o por otros usuarios no se detienen desde la app.
 
 ## Recuperación verificada
 
-El entorno del servidor está instalado con PyTorch 2.7.1+cu126, compatible con
-el driver 560 sin cambiar el driver. CUDA detecta la RTX 4090 y Whisper Turbo
-se cargó correctamente en GPU; la prueba de los endpoints de estado pasó. El
-proceso se detuvo al terminar la prueba. La grabación real aún debe comprobarse
-en el Mac con macOS Catalina.
+El entorno del servidor está instalado con faster-whisper 1.2.1 y CTranslate2
+4.9.2; PyTorch 2.7.1+cu126 queda para el rollback con openai-whisper. CUDA
+detecta la RTX 4090 y Whisper `large-v3` se cargó correctamente en GPU (unos
+1,9 GB de VRAM); las pruebas de `/transcribe` y `/transcribe/pcm` pasaron con
+grabaciones humanas reales. El proceso se detuvo al terminar la prueba. La
+grabación en vivo aún debe comprobarse en el Mac con macOS Catalina.

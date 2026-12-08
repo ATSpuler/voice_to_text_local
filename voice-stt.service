@@ -1,0 +1,23 @@
+[Unit]
+Description=Shared Whisper STT API (faster-whisper, used by VtV and the Mac clients)
+Documentation=file://%h/scratch/voice_to_text_local/README.md
+# Deliberately not enabled at boot: this is a shared GPU box. Link/start it on
+# demand with the stack, and stop it when the VRAM is needed.
+StartLimitIntervalSec=300
+StartLimitBurst=3
+
+[Service]
+Type=simple
+WorkingDirectory=%h/scratch/voice_to_text_local
+Environment=VOICE_MODEL=large-v3
+Environment=VOICE_HOST=0.0.0.0
+Environment=VOICE_PORT=8000
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/scratch/voice_to_text_local/.venv/bin/python %h/scratch/voice_to_text_local/server.py
+Restart=on-failure
+RestartSec=3
+KillMode=mixed
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target

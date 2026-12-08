@@ -19,6 +19,7 @@ fi
 uv sync --extra server
 
 .venv/bin/python - <<'PY'
+import ctranslate2
 import torch
 import whisper
 
@@ -28,7 +29,11 @@ print(f"CUDA available: {torch.cuda.is_available()}")
 if not torch.cuda.is_available():
     raise SystemExit("PyTorch cannot access CUDA; see the driver/runtime versions above.")
 print(f"GPU: {torch.cuda.get_device_name(0)}")
-print(f"Whisper: {whisper.__file__}")
+print(f"Whisper (rollback): {whisper.__file__}")
+print(f"CTranslate2: {ctranslate2.__version__}")
+print(f"CTranslate2 CUDA devices: {ctranslate2.get_cuda_device_count()}")
+if ctranslate2.get_cuda_device_count() < 1:
+    raise SystemExit("CTranslate2 cannot access CUDA; the active server needs it.")
 PY
 
 echo

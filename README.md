@@ -2,7 +2,9 @@
 
 A Mac records speech and sends it to a private Whisper server. Whisper returns
 a transcription in the language spoken; this is dictation, not a
-voice-to-voice assistant or translation service.
+voice-to-voice assistant or translation service. The same server is also the
+shared STT backend for VtV (`/home/mmurua/scratch/vtv`), so the 24 GB box holds
+one Whisper model instead of two.
 
 ## Current deployment
 
@@ -11,7 +13,12 @@ voice-to-voice assistant or translation service.
   Intel x86_64.
 - **Network path:** Mac → Tailscale jump host → FortiVPN → Debian server. The
   Debian server is not directly reachable from the Mac's Tailscale network.
-- **Model:** Whisper `turbo` by default. Language is auto-detected.
+- **Engine/model:** faster-whisper (CTranslate2) with Whisper `large-v3` by
+  default, `int8_float16` on CUDA; language is auto-detected. The model cache is
+  `~/models/vtv/whisper`, shared with VtV's local fallback.
+- **VRAM:** about 1.9 GB with `large-v3`, about 1.3 GB with `turbo`.
+- **Clients:** the Mac clients and VtV call the HTTP API; neither loads the
+  model in its own process.
 
 The native app manages an SSH ProxyJump and exposes the server locally at
 `http://127.0.0.1:18000`. Site-specific SSH hosts and usernames are stored in
@@ -21,9 +28,9 @@ it is not exposed directly to the Mac or the public internet.
 ## Set up and start the server
 
 The setup script uses the existing NVIDIA driver; it does not install or
-upgrade drivers. This server's driver supports CUDA 12.6, so the project pins
-PyTorch 2.7.1 with its CUDA 12.6 runtime rather than selecting a newer,
-incompatible CUDA build.
+upgrade drivers. The PyTorch 2.7.1+cu126 pin remains for the old
+openai-whisper rollback; the active server uses faster-whisper, which does not
+need PyTorch.
 
 ```bash
 cd /home/mmurua/scratch/voice_to_text_local
@@ -31,18 +38,72 @@ bash setup_server_fixed.sh
 .venv/bin/python server.py
 ```
 
-The first server start downloads the Whisper model. Wait for “Model loaded
-successfully” before connecting. Verify from the server with:
+The first server start downloads the Whisper model into `VOICE_MODEL_DIR`.
+Wait for “Model loaded successfully” before connecting. Verify from the server
+with:
 
 ```bash
 curl http://127.0.0.1:8000/
 ```
 
-Expected health fields include `"model_loaded": true`, `"device": "cuda:0"`,
-and `"gpu_available": true`. To select a different model or device, set
-`VOICE_MODEL` (`turbo`, `large-v3`, etc.) or `VOICE_DEVICE` (`auto`, `cuda`, or
-`cpu`) before starting. `auto` falls back to CPU if CUDA is unavailable;
-`cuda` fails loudly instead.
+Expected health fields include `"engine": "faster-whisper"`,
+`"model_loaded": true`, `"device": "cuda"`, `"compute_type": "int8_float16"`,
+and `"gpu_available": true`.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICE_MODEL` | `large-v3` | faster-whisper model: `large-v3`, `turbo`, or a Hugging Face repo id |
+| `VOICE_MODEL_DIR` | `~/models/vtv/whisper` | model cache; shared with VtV |
+| `VOICE_DEVICE` | `auto` | `auto`, `cuda`, or `cpu`; `auto` falls back to CPU, `cuda` fails loudly |
+| `VOICE_COMPUTE` | `int8_float16` on CUDA, `int8` on CPU | CTranslate2 compute type |
+| `VOICE_HOST` / `VOICE_PORT` | `0.0.0.0` / `8000` | API bind address |
+
+`large-v3` is the default because it preserves VtV's short-utterance gate. On
+the real ambient recordings, `large-v3` reported `no_speech_prob` 0.88–0.90 and
+the gate rejected the 1 s noise clips; `turbo` reported 0.00 and accepted every
+one. `turbo` is about 0.6 GB smaller and faster, but use it only for Mac-only
+dictation, not the shared VtV service.
+
+## Shared STT service (VtV + Mac)
+
+Run one `server.py` on the Debian box. VtV points at it instead of loading its
+own copy:
+
+```bash
+# VtV environment (or a vtv.service drop-in)
+VTV_STT_URL=http://127.0.0.1:8000
+```
+
+With `VTV_STT_URL` set, `vtv.stt.make_stt()` returns `RemoteSTT`; VtV sends raw
+16 kHz float32 PCM to `POST /transcribe/pcm` and receives the same
+`no_speech_prob`/`avg_logprob` metadata its gates use. If the URL is set but the
+service is down, VtV fails closed rather than silently loading a second model.
+Start the STT service before VtV.
+
+Benefits on this box:
+
+- one model in VRAM instead of two, and one CUDA context instead of two;
+- one serialized inference queue, so Mac dictation and VtV turns cannot
+  time-slice two models;
+- a single warm model, so neither side pays a cold load on its first request.
+
+Measured on the RTX 4090 with a 4.1 s clip: the previous openai-whisper server
+used ~5.3 GB of VRAM and 1.4 s; faster-whisper `large-v3` uses ~1.9 GB and
+0.28 s warm (`turbo` ~1.3 GB and 0.12 s, with the gate caveat above).
+
+The service can be supervised with the included user unit (not enabled at
+boot; this is a shared GPU box):
+
+```bash
+systemctl --user link "$PWD/voice-stt.service"
+systemctl --user start voice-stt.service
+systemctl --user status voice-stt.service
+```
+
+`start_voice_system.sh` checks the health endpoint first and skips starting a
+duplicate server when one is already answering. `stop_voice_system.sh` still
+only stops the tmux-managed server, so it does not stop a systemd-managed
+shared service.
 
 ## Native Mac app
 
@@ -179,10 +240,17 @@ spoken: the API explicitly requests Whisper's `transcribe` task, not `translate`
 
 ## API
 
-- `GET /` — health and model/device status
+- `GET /` — health, engine, model/device status
 - `GET /model-info` — loaded model details
-- `POST /transcribe` — multipart field `audio`, returns `text`, detected
-  `language`, and Whisper segments
+- `POST /transcribe` — multipart field `audio`; returns `text`, detected
+  `language`, `language_probability`, `no_speech_prob`, `avg_logprob`, and
+  `segments`
+- `POST /transcribe/pcm` — raw mono PCM body with query parameters
+  `format=f32|f16|i16` (default `f32`), `sample_rate=16000`, optional
+  `language`, optional `beam_size`; the low-latency path used by VtV
+
+The `/transcribe` response keeps the old `text`, `language`, and `segments`
+fields, so the existing Mac clients need no change.
 
 The service has no API authentication. Keep port 8000 off the public internet
 and access it only through the private network and SSH tunnel.
