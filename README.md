@@ -46,7 +46,12 @@ and `"gpu_available": true`. To select a different model or device, set
 
 ## Native Mac app
 
-The native client in [`macos/`](macos/) targets macOS 10.15 and Intel x86_64.
+The native client in [`macos/`](macos/) supports Intel `x86_64` from macOS
+10.15 and Apple-silicon `arm64` from macOS 11. The build script selects the
+build Mac's native architecture automatically. See the complete, reproducible
+[macOS 13.7.8 build and deployment specification](macos/BUILD_SPECS.md) for
+machine requirements, the current SSH topology, migration steps, and the
+acceptance checklist.
 It uses AppKit, AVFoundation, URLSession, and Carbon directly; it does not need
 AppleScript, Python, FFmpeg, PyAudio, APSW, pip, Hammerspoon, or Terminal at
 runtime.
