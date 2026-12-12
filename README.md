@@ -38,17 +38,17 @@ bash setup_server_fixed.sh
 .venv/bin/python server.py
 ```
 
-The first server start downloads the Whisper model into `VOICE_MODEL_DIR`.
-Wait for “Model loaded successfully” before connecting. Verify from the server
-with:
+The first transcription downloads the Whisper model into `VOICE_MODEL_DIR`;
+service start and status probes do not. Verify from the server with:
 
 ```bash
 curl http://127.0.0.1:8000/
 ```
 
 Expected health fields include `"engine": "faster-whisper"`,
-`"model_loaded": true`, `"device": "cuda"`, `"compute_type": "int8_float16"`,
-and `"gpu_available": true`.
+`"device": "cuda"`, `"compute_type": "int8_float16"`, and
+`"gpu_available": true`. `"model_loaded"` is `false` until the first
+`/transcribe` (the model is loaded lazily) and after an idle drop.
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -56,7 +56,9 @@ and `"gpu_available": true`.
 | `VOICE_MODEL_DIR` | `~/models/vtv/whisper` | model cache; shared with VtV |
 | `VOICE_DEVICE` | `auto` | `auto`, `cuda`, or `cpu`; `auto` falls back to CPU, `cuda` fails loudly |
 | `VOICE_COMPUTE` | `int8_float16` on CUDA, `int8` on CPU | CTranslate2 compute type |
-| `VOICE_HOST` / `VOICE_PORT` | `0.0.0.0` / `8000` | API bind address |
+| `VOICE_HOST` / `VOICE_PORT` | `0.0.0.0` / `8000` | API bind address (ignored when systemd passes the socket) |
+| `VOICE_MODEL_IDLE_SECONDS` | `0` | drop the model after this many seconds without a transcription; the installed unit sets `900` |
+| `VOICE_IDLE_EXIT_SECONDS` | `0` | stop the process after this many seconds without a transcription; the installed unit sets `900` and hands the port to `voice-stt.socket` |
 
 `large-v3` is the default because it preserves VtV's short-utterance gate. On
 the real ambient recordings, `large-v3` reported `no_speech_prob` 0.88–0.90 and
@@ -85,39 +87,59 @@ Benefits on this box:
 - one model in VRAM instead of two, and one CUDA context instead of two;
 - one serialized inference queue, so Mac dictation and VtV turns cannot
   time-slice two models;
-- a single model, loaded while either side is active and dropped when idle
-  (see below), so neither side pays a cold load on its first request.
+- the model loads on the first transcription and is dropped and stopped after
+  15 quiet minutes; the systemd socket starts the service again on the next
+  connection (see below).
 
 Measured on the RTX 4090 with a 4.1 s clip: the previous openai-whisper server
 used ~5.3 GB of VRAM and 1.4 s; faster-whisper `large-v3` uses ~1.9 GB and
 0.28 s warm (`turbo` ~1.3 GB and 0.12 s, with the gate caveat above).
 
-The service can be supervised with the included user unit (not enabled at
-boot; this is a shared GPU box):
+The service is supervised by a user socket and service (not enabled at boot;
+this is a shared GPU box). Start the **socket**, so the service can exit on
+idle and the next connection starts it again:
 
 ```bash
-systemctl --user link "$PWD/voice-stt.service"
-systemctl --user start voice-stt.service
-systemctl --user status voice-stt.service
+systemctl --user link "$PWD/voice-stt.socket" "$PWD/voice-stt.service"
+systemctl --user start voice-stt.socket
+systemctl --user status voice-stt.socket voice-stt.service
 ```
 
 `start_voice_system.sh` checks the health endpoint first, then starts
-`voice-stt.service` (never a tmux copy, which would be invisible to systemd
-and hold the model forever). `stop_voice_system.sh` stops the unit first, then
-any legacy tmux session.
+`voice-stt.socket` (never a tmux copy, which would be invisible to systemd
+and hold the model forever). `stop_voice_system.sh` stops the socket first so
+it cannot wake the service again, then the service and any legacy tmux
+session. A direct `systemctl --user start voice-stt.service` is also safe when
+the socket is not already listening: its idle exit hands port 8000 to
+`voice-stt.socket`.
 
-### Idle unload
+### Idle unload and shutdown
 
-The unit loads the model at startup and drops it — not the process — after
-`VOICE_MODEL_IDLE_SECONDS` without work (the installed unit sets 300). That
-returns ~1.5 GiB of the ~1.9 GiB; the remaining CUDA context (~0.4 GB) goes
-only when the process exits. Dropping the model also asks glibc to return the
-freed host heap (`malloc_trim`): without it RSS settled at 5.0 GB after two
-reload cycles, with it at 0.6 GB. The next transcription reloads in ~4 s, and
-`GET /` keeps answering with `model_loaded: false`, so a client that polls the
-status page does not keep the GPU allocated. Only `/transcribe*` and `/health`
-count as work; VtV probes `/health` every 60 s, so its turns stay warm, while
-an open-but-unused Mac client does not.
+Only a real `/transcribe` request counts as work. The Mac clients' `GET /`
+status polls and VtV's 60 s `/health` probe do not keep anything warm; counting
+them was why the model used to stay resident for as long as any client was
+open.
+
+Two timers run from the last transcription; the installed unit sets both to
+15 minutes, so the model and the process go together:
+
+- **900 s** (`VOICE_MODEL_IDLE_SECONDS`): drop the model. This returns ~1.5 GiB
+  of the ~1.9 GiB; the CUDA context (~0.4 GiB) stays with the process. Dropping
+  the model also asks glibc to return the freed host heap (`malloc_trim`):
+  without it RSS settled at 5.0 GB after two reload cycles, with it at 0.6 GB.
+  Set this lower (for example `300`) to free VRAM earlier while keeping the
+  process warm.
+- **900 s** (`VOICE_IDLE_EXIT_SECONDS`): stop the process, returning the CUDA
+  context and the host RSS. The port is handed to `voice-stt.socket` when the
+  service was started directly; a socket-triggered service leaves the socket
+  listening anyway. The next connection starts the service and the model loads
+  lazily on the first `/transcribe` (~4 s), not on `/` or `/health`.
+
+The model therefore loads on the first transcription, not at service start.
+`GET /` keeps answering with `model_loaded: false` after the drop and while
+the process is stopped (the socket wakes it). VtV's first turn after more than
+15 quiet minutes pays the reload; its own warm-up does a real transcription at
+startup, so ordinary sessions stay warm.
 
 ## Native Mac app
 
@@ -191,10 +213,10 @@ repository:
 ```
 
 Relaunch the app afterward. It will use the system `/usr/bin/ssh` in batch mode,
-start `server.py` in a `voice_server_native` tmux session when needed, create a
-localhost forward, and wait for the Whisper health endpoint before accepting a
-recording. It monitors the connection and reconnects automatically if the SSH
-forward disappears. This requires existing key-based SSH access; the app never
+start `voice-stt.socket` when needed (the first connection starts the
+service), create a localhost forward, and wait for the Whisper health endpoint
+before accepting a recording. It monitors the connection and reconnects
+automatically if the SSH forward disappears. This requires existing key-based SSH access; the app never
 stores an SSH password. Run `./macos/configure_ssh_tunnel.sh --disable` to
 return to the direct server URL.
 

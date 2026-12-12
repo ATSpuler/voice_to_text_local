@@ -32,6 +32,15 @@ check_client() {
 check_server() {
     local server_running=false
     local port_open=false
+    local unit_active=false
+
+    # The current deployment is a systemd user socket/service; a socket that
+    # is listening is available even while the service is stopped (the first
+    # connection starts it). The tmux sessions are the legacy launcher.
+    if ssh "${SERVER_USER}@${SERVER_HOST}" \
+        'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active --quiet voice-stt.socket || XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user is-active --quiet voice-stt.service' 2>/dev/null; then
+        unit_active=true
+    fi
 
     # Either the shell launcher or native app may own the project server.
     if ssh "${SERVER_USER}@${SERVER_HOST}" \
@@ -44,7 +53,13 @@ check_server() {
         port_open=true
     fi
 
-    if [ "$server_running" = true ] && [ "$port_open" = true ]; then
+    if [ "$unit_active" = true ] && [ "$port_open" = true ]; then
+        echo -e "  ${GREEN}✓${NC} Server available (systemd socket, ${SERVER_HOST}:${SERVER_PORT})"
+        return 0
+    elif [ "$unit_active" = true ]; then
+        echo -e "  ${YELLOW}⚠${NC} voice-stt socket/service active but port not accessible"
+        return 1
+    elif [ "$server_running" = true ] && [ "$port_open" = true ]; then
         echo -e "  ${GREEN}✓${NC} Server running (${SERVER_HOST}:${SERVER_PORT})"
         return 0
     elif [ "$server_running" = true ]; then

@@ -19,7 +19,9 @@
 - **Shared STT:** this one server is also VtV's STT backend. Set
   `VTV_STT_URL=http://127.0.0.1:8000` on VtV; it then uses `RemoteSTT` and
   does not load its own Whisper copy. Start this server before VtV. The user
-  unit `voice-stt.service` supervises it without enabling it at boot.
+  socket `voice-stt.socket` starts the service on demand and stays listening
+  after the service exits; `voice-stt.service` drops the model and exits after
+  15 quiet minutes, returning the whole GPU. Neither is enabled at boot.
 
 ## Setup and run
 
@@ -34,7 +36,7 @@ bash setup_server_fixed.sh
 .venv/bin/python server.py
 ```
 
-The Whisper model is cached on first server startup in
+The Whisper model is cached on the first transcription in
 `VOICE_MODEL_DIR` (default `~/models/vtv/whisper`). Health check:
 
 ```bash

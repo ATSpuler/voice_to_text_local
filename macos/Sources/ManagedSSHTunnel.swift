@@ -129,12 +129,14 @@ final class ManagedSSHTunnel {
     private func bootstrapRemoteServer() {
         onStatus?("Starting remote transcription server…")
 
-        // Start the supervised shared service, never a tmux copy.  A tmux
-        // `server.py` is invisible to systemd, holds the model forever and
-        // blocks `voice-stt.service` from binding the port; it also pulls in
-        // nothing else, so this can never start VtV's stack.
+        // Start the shared service's socket, never a tmux copy.  The socket
+        // stays listening after the service exits on idle, so it also fixes
+        // the case where the service was stopped (idle or otherwise) before
+        // this launch: the health probe below is the connection that starts
+        // it.  The socket pulls in nothing else, so this can never start
+        // VtV's stack.
         let remoteCommand = "XDG_RUNTIME_DIR=/run/user/$(id -u) " +
-            "systemctl --user start voice-stt.service"
+            "systemctl --user start voice-stt.socket"
 
         let process = Process()
         let standardError = Pipe()

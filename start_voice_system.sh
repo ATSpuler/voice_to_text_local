@@ -46,8 +46,8 @@ cleanup_on_error() {
     # Kill tmux sessions if they exist
     tmux has-session -t "${CLIENT_SESSION}" 2>/dev/null && tmux kill-session -t "${CLIENT_SESSION}"
 
-    # The server is systemd-managed; leave it alone. It unloads its own model
-    # when idle, so a failed client start must not interrupt VtV.
+    # The server is systemd-managed; leave it alone. It drops its model and
+    # stops when idle, so a failed client start must not interrupt VtV.
 
     exit 1
 }
@@ -90,22 +90,22 @@ check_prerequisites() {
 start_server() {
     log_info "Starting server on ${SERVER_HOST}..."
 
-    # A systemd-managed shared server (voice-stt.service) may already be up;
-    # starting a tmux copy would fail with "address already in use" and could
-    # interrupt VtV's STT mid-turn.
-    if curl -fsS --max-time 3 "http://${SERVER_HOST}:${SERVER_PORT}/" >/dev/null 2>&1; then
+    # A systemd-managed shared server (voice-stt.socket/voice-stt.service) may
+    # already be up. The socket accepts a connection even while the service is
+    # stopped, so this probe also wakes an idle-exited service.
+    if curl -fsS --max-time 5 "http://${SERVER_HOST}:${SERVER_PORT}/" >/dev/null 2>&1; then
         log_success "Server already answering on ${SERVER_HOST}:${SERVER_PORT}; leaving it running"
         return 0
     fi
 
-    # Start the systemd unit, never a tmux copy: only the unit is supervised,
-    # unloads its model when idle, and returns the GPU. A tmux copy would be
-    # invisible to systemd and hold the model forever.
+    # Start the socket, never a tmux copy. The socket stays listening when the
+    # service exits on idle, and the first connection starts it again. A tmux
+    # copy would be invisible to systemd and hold the model forever.
     if ssh "${SERVER_USER}@${SERVER_HOST}" \
-        'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user start voice-stt.service'; then
-        log_success "voice-stt.service started"
+        'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user start voice-stt.socket'; then
+        log_success "voice-stt.socket started"
     else
-        log_error "Failed to start voice-stt.service"
+        log_error "Failed to start voice-stt.socket"
         exit 1
     fi
 }

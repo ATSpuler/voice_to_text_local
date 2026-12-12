@@ -33,11 +33,12 @@ else
     log_warn "Client session not found"
 fi
 
-# The shared service is systemd-managed. Stopping the unit frees the model
-# now; the tmux sessions below are the legacy launcher and may not exist.
+# The shared service is systemd-managed. Stop the socket first so it cannot
+# wake the service again, then the service itself. Stopping only the service
+# would leave the socket listening and the next probe would start it again.
 if ssh "${SERVER_USER}@${SERVER_HOST}" \
-    'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop voice-stt.service' 2>/dev/null; then
-    log_success "voice-stt.service stopped"
+    'XDG_RUNTIME_DIR=/run/user/$(id -u) systemctl --user stop voice-stt.socket voice-stt.service' 2>/dev/null; then
+    log_success "voice-stt.socket and voice-stt.service stopped"
 fi
 
 # Stop only this project's two known tmux sessions.  Do not match or kill

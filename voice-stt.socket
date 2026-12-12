@@ -1,0 +1,16 @@
+[Unit]
+Description=Shared Whisper STT API socket (starts the service on demand)
+Documentation=file://%h/scratch/voice_to_text_local/README.md
+# Deliberately not enabled at boot: this is a shared GPU box. Start the socket
+# with the stack or on demand; it stays listening after the service exits on
+# idle, so the next client connection starts the service again.
+
+[Socket]
+Service=voice-stt.service
+ListenStream=0.0.0.0:8000
+Accept=no
+# The connection is queued here while the service starts; the client sees a
+# normal TCP connect and pays only the service/model start, not a refused port.
+
+[Install]
+WantedBy=sockets.target

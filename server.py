@@ -15,6 +15,9 @@ from __future__ import annotations
 import asyncio
 import gc
 import os
+import shlex
+import socket
+import subprocess
 import tempfile
 import time
 from contextlib import asynccontextmanager
@@ -33,12 +36,23 @@ model = None
 loaded = {"model": None, "device": None, "compute_type": None}
 gpu_count = 0
 inference_lock = Lock()
-# Seconds without a real request (transcribe or the keepalive probe) before the
-# model is dropped and its VRAM returned. 0 keeps the old always-resident
-# behaviour; the shared unit sets 300. The process stays up so clients that
-# poll GET / do not see a dead server.
+# Only a real transcription is work. Status probes (`GET /` from the Mac
+# clients, `/health` from VtV) are cheap and must not pin the GPU or the
+# process. `IDLE_SECONDS` drops the model (most of the VRAM); `EXIT_SECONDS`
+# stops the process (the CUDA context left behind by a model drop) and hands
+# the port to `voice-stt.socket`, which starts the service again on the next
+# connection. 0 disables a timer; the installed unit sets both.
 IDLE_SECONDS = float(os.environ.get("VOICE_MODEL_IDLE_SECONDS", "0") or 0)
-last_use = time.monotonic()
+EXIT_SECONDS = float(os.environ.get("VOICE_IDLE_EXIT_SECONDS", "0") or 0)
+SOCKET_UNIT = os.environ.get("VOICE_SOCKET_UNIT", "voice-stt.socket")
+last_work = time.monotonic()
+
+# Set in __main__ before uvicorn starts. The process only exits when it owns
+# its listening socket, so it can close it and hand the port to the socket
+# unit. A `uvicorn server:app` run leaves this None and keeps the old
+# always-resident behaviour.
+listener: Optional[socket.socket] = None
+socket_activated = False
 
 
 def _cuda_device_count() -> int:
@@ -134,18 +148,100 @@ def _drop_model_locked() -> None:
     print("Idle: model unloaded, VRAM released", flush=True)
 
 
+def _release_listener() -> None:
+    """Close our listening socket so the socket unit can take the port."""
+    global listener
+    if listener is None:
+        return
+    try:
+        listener.close()
+    except OSError:
+        pass
+    listener = None
+
+
+def _schedule_socket_wake() -> None:
+    """Start the socket unit after this process is gone.
+
+    systemd refuses to start a socket whose service is still active, and a
+    direct start would also race the kernel's release of the listener. A
+    transient timer retries a moment later, when the service is inactive.
+    """
+    if socket_activated:
+        return
+    unit = f"voice-stt-wake-{os.getpid()}-{time.time_ns() % 1_000_000}"
+    # The service is still "active" for a moment after the main process exits;
+    # systemd refuses to bind a socket whose service is active. Retry until the
+    # unit is fully stopped, then leave the socket listening for the next
+    # request.
+    start = f"systemctl --user start {shlex.quote(SOCKET_UNIT)}"
+    script = (
+        "for _ in 1 2 3 4 5 6 7 8 9 10; do "
+        f"{start} && exit 0; sleep 0.5; done; exit 1"
+    )
+    try:
+        subprocess.run(
+            [
+                "systemd-run", "--user", "--on-active=1", "--collect",
+                f"--unit={unit}",
+                "/bin/sh", "-c", script,
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+            check=False,
+        )
+    except Exception:  # noqa: BLE001 - no systemd, no handoff
+        pass
+
+
+def _exit_idle() -> None:
+    """Stop the process and leave a listener for the next connection.
+
+    A socket-triggered service already has a listener. A service started
+    directly schedules the socket unit and exits; the timer starts the socket
+    after systemd has finished tearing this unit down.
+    """
+    print(
+        f"Idle: no transcription for {EXIT_SECONDS / 60:.0f} min; stopping "
+        f"(next connection wakes {SOCKET_UNIT})",
+        flush=True,
+    )
+    _release_listener()
+    _schedule_socket_wake()
+    # The model is already dropped and the listener is closed; skip uvicorn's
+    # graceful path so the exit status is 0 and systemd does not restart us.
+    os._exit(0)
+
+
 async def _idle_loop() -> None:
-    """Drop the model after ``IDLE_SECONDS`` without work; keep the process."""
-    interval = max(1.0, min(15.0, IDLE_SECONDS / 4))
+    """Drop the model, then stop the process, after work goes stale."""
+    thresholds = [t for t in (IDLE_SECONDS, EXIT_SECONDS) if t > 0]
+    interval = max(1.0, min(15.0, min(thresholds) / 4))
     while True:
         await asyncio.sleep(interval)
-        if model is None or time.monotonic() - last_use < IDLE_SECONDS:
+        now = time.monotonic()
+        idle_for = now - last_work
+        drop_due = model is not None and IDLE_SECONDS > 0 and idle_for >= IDLE_SECONDS
+        exit_due = (
+            EXIT_SECONDS > 0 and listener is not None and idle_for >= EXIT_SECONDS
+        )
+        if not drop_due and not exit_due:
             continue
         # Never pull the rug out from under an in-flight transcription.
         if not inference_lock.acquire(blocking=False):
             continue
         try:
-            if model is not None and time.monotonic() - last_use >= IDLE_SECONDS:
+            idle_for = time.monotonic() - last_work
+            if (
+                EXIT_SECONDS > 0
+                and listener is not None
+                and idle_for >= EXIT_SECONDS
+            ):
+                _drop_model_locked()
+                _exit_idle()
+                return
+            if model is not None and IDLE_SECONDS > 0 and idle_for >= IDLE_SECONDS:
                 _drop_model_locked()
         finally:
             inference_lock.release()
@@ -153,11 +249,25 @@ async def _idle_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    load_model()
+    """Serve immediately; the model loads on the first transcription.
+
+    Eager loading made every socket reactivation (including a harmless
+    ``GET /``) pay the 4 s model load and allocate the GPU. That defeats the
+    idle exit and makes status polling indistinguishable from work.
+    """
     task = None
-    if IDLE_SECONDS > 0:
+    if IDLE_SECONDS > 0 or EXIT_SECONDS > 0:
         task = asyncio.create_task(_idle_loop())
-        print(f"Idle unload after {IDLE_SECONDS:.0f}s without work", flush=True)
+        limits = []
+        if IDLE_SECONDS > 0:
+            limits.append(f"model drop after {IDLE_SECONDS:.0f}s")
+        if EXIT_SECONDS > 0:
+            if listener is not None:
+                limits.append(f"process exit after {EXIT_SECONDS:.0f}s")
+            else:
+                limits.append("process exit disabled (listener not owned)")
+        print("Idle: " + ", ".join(limits) + " without a transcription", flush=True)
+    print("Model loads on the first transcription", flush=True)
     try:
         yield
     finally:
@@ -177,26 +287,28 @@ app.add_middleware(
 
 @app.middleware("http")
 async def _touch(request: Request, call_next):
-    """Only real work and the keepalive probe keep the model warm.
+    """Only a real transcription keeps the model and the process warm.
 
-    ``GET /`` is the status page the Mac clients poll every ~10 s. Counting it
-    would pin the GPU for as long as any client stays open, which is exactly
-    the leak this timer exists to prevent.
+    ``GET /`` is the status page the Mac clients poll every ~10 s and
+    ``/health`` is VtV's 60 s keepalive. Counting either would pin the GPU for
+    as long as any client stays open, which is exactly the leak the timer
+    exists to prevent. VtV warms the shared model with a real transcription
+    when it starts, so an idle gap costs one reload on its next turn.
     """
-    global last_use
+    global last_work
     path = request.url.path
-    counted = path == "/health" or path.startswith("/transcribe")
+    counted = path.startswith("/transcribe")
     if counted:
-        last_use = time.monotonic()
+        last_work = time.monotonic()
     response = await call_next(request)
     if counted:
-        last_use = time.monotonic()
+        last_work = time.monotonic()
     return response
 
 
 @app.get("/health")
 async def health():
-    """Liveness probe for clients that will use the model next (VtV)."""
+    """Liveness probe; it does not keep the idle timer warm."""
     return {"status": "ok", "model_loaded": model is not None}
 
 
@@ -402,13 +514,38 @@ async def transcribe_pcm(
         ) from exc
 
 
+def _systemd_socket_fd() -> Optional[int]:
+    """File descriptor from ``voice-stt.socket``, or None when started directly."""
+    try:
+        if int(os.environ.get("LISTEN_PID", "0")) != os.getpid():
+            return None
+        if int(os.environ.get("LISTEN_FDS", "0")) < 1:
+            return None
+    except ValueError:
+        return None
+    # systemd passes its first listening socket as fd 3.
+    return 3
+
+
+def _make_listener() -> tuple[socket.socket, bool]:
+    """Own the listening socket either way, so an idle exit can hand it off."""
+    fd = _systemd_socket_fd()
+    if fd is not None:
+        return socket.socket(fileno=fd), True
+    host = os.environ.get("VOICE_HOST", "0.0.0.0")
+    port = int(os.environ.get("VOICE_PORT", "8000"))
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    sock.bind((host, port))
+    sock.listen(2048)
+    return sock, False
+
+
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(
-        app,
-        host=os.environ.get("VOICE_HOST", "0.0.0.0"),
-        port=int(os.environ.get("VOICE_PORT", "8000")),
-        reload=False,
-        workers=1,
-    )
+    listener, socket_activated = _make_listener()
+    host = os.environ.get("VOICE_HOST", "0.0.0.0")
+    port = int(os.environ.get("VOICE_PORT", "8000"))
+    config = uvicorn.Config(app, host=host, port=port, log_level="info")
+    uvicorn.Server(config).run(sockets=[listener])
