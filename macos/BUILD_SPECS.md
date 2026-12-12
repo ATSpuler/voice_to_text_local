@@ -68,10 +68,8 @@ The transcription server is separate from the Mac app:
 - Managed local forward on the Mac: `127.0.0.1:18000`.
 - SSH jump target: `al@100.107.71.56`.
 - SSH destination target: `mmurua@172.16.34.29`.
-- Remote process: `.venv/bin/python server.py` in tmux session
-  `voice_server_native`.
-- Server API uses Whisper `turbo`, auto-detects language, and uses the
-  `transcribe` task rather than translation.
+- Remote process: the shared `voice-stt.service` systemd user service.
+- The server uses faster-whisper and auto-detects the language.
 
 These connection values are runtime configuration, not compiled into the app.
 They can be recreated on the Ventura laptop with:
@@ -134,5 +132,6 @@ require removing and re-adding the app in those privacy lists.
 4. A Spanish test remains Spanish and pastes once into TextEdit.
 5. With Accessibility disabled, transcription remains on the clipboard and
    the menu reports `VTT COPY`.
-6. The app reaches the server through `127.0.0.1:18000`, and quitting the app
-   stops only its `voice_server_native` tmux session.
+6. While the app is running, `curl -fsS http://127.0.0.1:18000/health`
+   returns a healthy response. Quitting the app closes its SSH tunnel and
+   leaves the shared transcription service running.
